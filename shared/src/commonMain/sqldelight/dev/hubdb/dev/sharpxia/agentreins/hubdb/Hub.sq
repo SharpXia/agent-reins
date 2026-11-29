@@ -455,6 +455,19 @@ WHERE conversationId = ? AND role = 'user' AND seq = 9223372036854775807
 ORDER BY (content = ?) DESC, ts DESC
 LIMIT 1;
 
+-- 回显内容对位（2026-11-29 重复绘制修复轮）：回显不带幂等键时，取同会话在途乐观行
+-- （seq=Long.MAX 占位序、sending/queued 在途态、正文等值、非失败）最旧一条供提升——
+-- 网关快回显可先于 command.acked(GATEWAY_ACKED) 到达（实测 echo 23.917 < ack 24.029），
+-- 此时乐观行还在 sending 态，旧「只清 delivered」去重清不掉它，ack 随后把它翻成
+-- delivered = 权威行 + 乐观行永久双气泡。正文等值即对位无损：同文多行按 FIFO（ts ASC）
+-- 逐条配对，回显到达序与发送序一致，显示零差异。仅取列不改行；提升仍走 promoteLocalEcho。
+selectOptimisticIdemByContent:
+SELECT idempotencyKey FROM hubMessages
+WHERE conversationId = ? AND role = 'user' AND seq = 9223372036854775807
+  AND uiState IN ('sending', 'queued') AND state != 'failed' AND content = ?
+ORDER BY ts ASC
+LIMIT 1;
+
 selectMessage:
 SELECT * FROM hubMessages WHERE messageId = ?;
 

@@ -733,31 +733,36 @@ final class HubStore {
 
     // ---------- wp-11：#16 新建会话入口 ----------
 
-    /// 主线卡判据（多主会话轮 2026-11-16 自入口禁用门**降级为分流判据**）：该 (gatewayId,
-    /// agentId) 在会话列表已有卡片 = 已有主线——createConversation 据此分流为 newMainSession=
-    /// true（新建主会话）写路径；false = 默认主线（mainSession=true，adopt 不 fork）。服务端
-    /// DISTINCT ON 聚合保证一 agent 至多一「默认主线」卡。
+    /// 主线卡判据（单主线口径 2026-11-29 起判据只服务「新建入口=开卡」分流）：该 (gatewayId,
+    /// agentId) 在会话列表已有卡片 = 已有会话——新建入口对这类 agent 不再建卡、直接开卡。
     func hasMainCard(gatewayId: String, agentId: String) -> Bool {
         conversations.contains { $0.gatewayId == gatewayId && $0.agentId == agentId }
     }
 
+    /// 已有会话卡（单主线口径 2026-11-29）：新建入口对已有卡的 agent 改为开卡不建卡——
+    /// 取该 (gatewayId, agentId) 最近活跃的一张（conversations 按 lastActiveAt 倒序，首中即最新）。
+    /// 多张存量卡（v1.4.0 多主会话期遗留）不在此收敛，走会话管理删除。
+    func existingConversationCard(gatewayId: String, agentId: String) -> UiConversation? {
+        conversations.first { $0.gatewayId == gatewayId && $0.agentId == agentId }
+    }
+
     private static func entryKey(gatewayId: String, agentId: String) -> String { "\(gatewayId)|\(agentId)" }
 
-    /// 新建会话（#16）：复用 hubCreateConversation（幂等键 Hub 生成，label 可空）。多主会话
-    /// 轮（2026-11-16）签名分流（评审 H2 通道）：无主线卡 = 默认主线（newMainSession=false，
-    /// 服务端 sessionKey=agent:<agentId>:main adopt 不 fork，新 session 兜底成卡）；已有主线卡 =
-    /// 新开一条主线（newMainSession=true，服务端以请求幂等键确定性派生 agent:<agentId>:
-    /// main-<idempotencyKey>——重试同键同会话，客户端永不拼键）。回执 null = 提交未送达或被
-    /// 服务端拒绝（网络不可达入队 PENDING_LOCAL 待 retryUnfinished 自动重放 / 确定性拒绝
-    /// 400/409 走 FAILED+null，DefaultCommandClient.submit）——显式降级态可重试（文案中性，
-    /// 评审 L9），不静默；成功即记「已提交」等待态，卡出现后 watchGateways 减法收敛清瞬态。
+    /// 新建会话（#16）：复用 hubCreateConversation（幂等键 Hub 生成，label 可空）。**恒为默认
+    /// 主线**（newMainSession=false，服务端 sessionKey=agent:<agentId>:main adopt 不 fork，新
+    /// session 兜底成卡）——单主线口径（2026-11-29 用户拍板「一个 agent 只留一条 main 会话，
+    /// 测试建独立 agent」）：v1.4.0 多主会话的客户端「有卡=新开主线」写路径退役（服务端契约
+    /// 能力保留、UI 不再触达），已有卡的 agent 由入口层直接开卡（existingConversationCard）。
+    /// 回执 null = 提交未送达或被服务端拒绝（网络不可达入队 PENDING_LOCAL 待 retryUnfinished
+    /// 自动重放 / 确定性拒绝 400/409 走 FAILED+null，DefaultCommandClient.submit）——显式降级
+    /// 态可重试（文案中性，评审 L9），不静默；成功即记「已提交」等待态，卡出现后 watchGateways
+    /// 减法收敛清瞬态。
     func createConversation(gatewayId: String, agentId: String) {
         let key = Self.entryKey(gatewayId: gatewayId, agentId: agentId)
-        let newMainSession = hasMainCard(gatewayId: gatewayId, agentId: agentId)
         guard !creatingConversation else { return }
         creatingConversation = true
         createConversationError = nil
-        bridge.hubCreateConversation(gatewayId: gatewayId, agentId: agentId, label: nil, newMainSession: newMainSession) { [weak self] commandId in
+        bridge.hubCreateConversation(gatewayId: gatewayId, agentId: agentId, label: nil, newMainSession: false) { [weak self] commandId in
             guard let self else { return }
             self.creatingConversation = false
             if commandId == nil || commandId!.isEmpty {

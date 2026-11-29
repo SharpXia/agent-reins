@@ -458,6 +458,44 @@ class DefaultEventProjector(
             // 行异锚，不清除即「流式幽灵气泡 + 重复 final 气泡」。同锚分支（未来 Gateway 回锚）
             // 下占位行即本行（被 ≠ 排除），随后 INSERT OR REPLACE 同键覆盖收敛，防御性保留。
             db.hubQueries.deleteStreamingPlaceholdersExcept(convId, d.messageId)
+            // 排队释放第二支点（2026-11-29 重复绘制修复轮）：run 活跃期发送的 queued 乐观行
+            // 原单一释放点 = run 终态事件（setRun releaseQueuedRows）；/status 类网关即时应答
+            // run 全程零 run.* 事件（事件表实查该会话全史无 run.*），终态不来 = queued 永不
+            // 释放「一直在排队」。网关产出真实 assistant 行 = 队列前进的地面证据，随行释放
+            // 本会话 queued 行（幂等：仅 queued→delivered 单向翻转，合成心跳行不计）。
+            if (d.role != ROLE_SYNTHETIC) {
+                db.hubQueries.releaseQueuedRows(convId)
+            }
+        } else if (d.idempotencyKey == null) {
+            // 内容对位提升（2026-11-29 重复绘制修复轮）：回显不带幂等键时，同会话同正文的
+            // 在途乐观行（sending/queued）按最旧优先整体提升为权威行——网关快回显先于
+            // GATEWAY_ACKED 到达时乐观行还在 sending 态，下方「只清 delivered」去重清不掉它，
+            // ack 随后把它翻成 delivered = 权威行+乐观行永久双气泡（服务端事件表实锤：
+            // echo 13:20:23.917 < ack 13:20:24.029，用户可见「消息发送两次/回复两次」）。
+            // 对位基准从幂等键放宽到正文（回显契约缺口 bridge 无法回填键）：同文多行按
+            // FIFO 逐条配对，显示零差异；提升保留乐观行附件列（promoteLocalEcho 不触列）。
+            val echoMatch = db.hubQueries.selectOptimisticIdemByContent(convId, d.content)
+                .executeAsOneOrNull()?.idempotencyKey
+            if (echoMatch != null) {
+                db.hubQueries.promoteLocalEcho(
+                    messageId = d.messageId,
+                    content = d.content,
+                    seq = seq,
+                    commandId = d.commandId,
+                    ts = envelope.ts,
+                    idempotencyKey = echoMatch,
+                )
+                // 清残留的已 DELIVERED 乐观行（同文多行交错场景：旧行已 delivered、新行
+                // sending 被本回显提升——promote 不清旁行，兜底扫一遍防双气泡）。
+                db.hubQueries.deleteDeliveredOptimisticExcept(convId, d.messageId)
+                db.hubQueries.touchConversationPreview(
+                    preview = d.content.take(PREVIEW_MAX),
+                    seq = seq,
+                    lastActiveAt = envelope.ts,
+                    conversationId = convId,
+                )
+                return
+            }
         }
         // v9.1 附件兜底（2026-11-10 真机 418 修复轮）：hub 侧 artifacts.message_id 绑定修复
         // 之前，网关回显 user 行的事件富化恒无附件（孤儿附件行按 message_id 聚合查不到）——

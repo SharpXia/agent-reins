@@ -79,14 +79,14 @@ import kotlinx.coroutines.launch
  *   （iOS HubViews 菜单 .disabled(compacting || conv.hasActiveRun) 同口径）；结果以
  *   compaction 合成行/校准回流，本端零解析；失败以面板横幅显式降级可重试。
  * - 新建会话入口（#16，网关/Agent 维度）：面板头「＋ 新建会话」→ 网关/Agent 弹窗，行态
- *   三态判定 [newConversationRowState]（多主会话轮 v1.4.0：原 hasMainCard 置灰门拆除——
- *   入口常开，「已提交」等待态、提交中 spinner、可新建）；提交失败显式降级可重试（文案
+ *   三态判定 [newConversationRowState]（提交中/已提交/可操作）；提交失败显式降级可重试（文案
  *   中性，评审 L9）；成卡以校准收敛为准零解析（回执不拼卡，DefaultHubClient 成功即触发
- *   一次校准，秒级入列；R4 周期兜底）。写路径按主线卡判据 [hasMainCard] 分流（iOS
- *   HubStore.createConversation 同签名）：无卡 = 默认主线（门面自动携带 mainSession=true，
- *   服务端组装 sessionKey=agent:<agentId>:main adopt 不 fork）；有卡 = 新开一条主线
- *   （newMainSession=true，服务端以请求幂等键确定性派生 main-<idempotencyKey>，重试同键
- *   同会话）——客户端永不拼键（wp-2 落地于 DefaultCommandClient.createConversation，ADR-14）。
+ *   一次校准，秒级入列；R4 周期兜底）。**单主线口径**（2026-11-29，iOS HubStore.createConversation
+ *   同改）：已有卡 agent = 开卡不建卡（submitCreate 内 onSelect 直开）；无卡 = 默认主线
+ *   （newMainSession=false，门面自动携带 mainSession=true，服务端组装 sessionKey=
+ *   agent:<agentId>:main adopt 不 fork，重试同键同会话）——v1.4.0 多主会话「有卡=新开主线」
+ *   客户端写路径退役（服务端契约能力保留 UI 不触达），客户端永不拼键（wp-2 落地于
+ *   DefaultCommandClient.createConversation，ADR-14）。
  * v1.4.0 会话管理（#28 清单 / #19 rename / #29 delete）：agent 行（GatewaysPanel）与会话卡
  * 右键菜单「管理会话」→ [AgentSessionsManagerDialog]——全量会话行（管理面不收敛不筛族）；
  * rename 仅主线族行开放（评审 M7：#19 服务端只在卡行集内解析，task/channel 行必 404
@@ -172,17 +172,23 @@ internal fun ConversationListPanel(
     }
 
     fun submitCreate(gatewayId: String, agentId: String) {
-        // iOS HubStore.createConversation 同守卫：提交中单飞。多主会话轮置灰门拆除——写路径按
-        // 主线卡判据分流（无卡 = 默认主线 mainSession=true adopt 不 fork；有卡 = 新开主线
-        // newMainSession=true，服务端以请求幂等键确定性派生 main-<idempotencyKey>，重试同键同会话）
+        // 单主线口径（2026-11-29，iOS HubStore.createConversation 同改）：已有卡 agent=开卡
+        // 不建卡（v1.4.0「有卡=新开主线」写路径退役，服务端契约能力保留 UI 不触达）；无卡 =
+        // 默认主线（newMainSession=false，服务端 adopt 不 fork，重试同键同会话）。提交中单飞。
+        val existing = conversations.firstOrNull { it.gatewayId == gatewayId && it.agentId == agentId }
+        if (existing != null) {
+            showNewConversation = false
+            createError = null
+            onSelect(existing.conversationId)
+            return
+        }
         if (creatingKey != null) return
         val key = conversationEntryKey(gatewayId, agentId)
-        val newMainSession = hasMainCard(conversations, gatewayId, agentId)
         createError = null
         creatingKey = key
         scope.launch {
             val ok = runCatching {
-                client.createConversation(gatewayId, agentId, null, newMainSession = newMainSession)
+                client.createConversation(gatewayId, agentId, null, newMainSession = false)
             }.map { it.commandId.isNotBlank() }.getOrDefault(false)
             creatingKey = null
             // 评审 L9：文案中性——网络不可达已入本地队列（PENDING_LOCAL）待自动重放、确定性
@@ -591,7 +597,7 @@ private fun NewConversationDialog(
             Column(modifier = Modifier.width(420.dp).heightIn(max = 560.dp).padding(16.dp)) {
                 Text("新建会话", style = MaterialTheme.typography.titleMedium)
                 Text(
-                    "无主线卡 Agent 新建默认主线；已有主线卡的 Agent 新开独立主线会话——均校准后入列",
+                    "无会话的 Agent 新建默认主线；已有会话的 Agent 点按直接打开（单主线口径）",
                     fontSize = 11.sp,
                     color = ink.textTertiary, // 原 0xFF888888
                 )
@@ -632,10 +638,20 @@ private fun NewConversationDialog(
                                     NewConversationAgentRow(
                                         gatewayId = gw.gatewayId,
                                         agent = agent,
+                                        // 单主线口径（2026-11-29）：行携带开卡/建卡判据——已有卡
+                                        // agent 行按钮呈「打开」，点按跳过确认层直连 onSubmit
+                                        //（submitCreate 内开卡返回，无副作用不设确认）。
+                                        hasCard = hasMainCard(conversations, gw.gatewayId, agent.agentId),
                                         state = newConversationRowState(
                                             gw.gatewayId, agent.agentId, submittedKeys, creatingKey,
                                         ),
-                                        onCreate = { confirmTarget = gw.gatewayId to agent },
+                                        onCreate = {
+                                            if (hasMainCard(conversations, gw.gatewayId, agent.agentId)) {
+                                                onSubmit(gw.gatewayId, agent.agentId)
+                                            } else {
+                                                confirmTarget = gw.gatewayId to agent
+                                            }
+                                        },
                                     )
                                 }
                             }
@@ -670,9 +686,9 @@ private fun NewConversationDialog(
         }
     }
 
-    // 新建确认层（v1.4.0 追补 2026-11-16；iOS confirmationDialog 同文案族）
+    // 新建确认层（v1.4.0 追补 2026-11-16 防手滑保留；单主线口径 2026-11-29——只有无卡 agent
+    // 到达本层，固定「新建会话」文案；iOS confirmationDialog 同文案族）
     confirmTarget?.let { (gatewayId, agent) ->
-        val newMain = hasMainCard(conversations, gatewayId, agent.agentId)
         val title = agent.label.ifBlank { agent.agentId }
         Dialog(onDismissRequest = { confirmTarget = null }) {
             Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surface) {
@@ -680,12 +696,9 @@ private fun NewConversationDialog(
                     modifier = Modifier.width(340.dp).padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
+                    Text("为「$title」新建会话？", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        if (newMain) "为「$title」新建主会话？" else "为「$title」新建会话？",
-                        style = MaterialTheme.typography.titleMedium,
-                    )
-                    Text(
-                        "每次新建都会创建一张独立的会话卡（多个主会话互不干扰）。",
+                        "将为该 Agent 建立默认主线会话（已有会话的 Agent 会直接打开而不重复建卡）。",
                         fontSize = 12.sp,
                         color = ink.textTertiary, // 原 0xFF888888
                     )
@@ -700,7 +713,7 @@ private fun NewConversationDialog(
                             confirmTarget = null
                             onSubmit(gatewayId, agent.agentId)
                         }) {
-                            Text(if (newMain) "新建主会话" else "新建会话")
+                            Text("新建会话")
                         }
                     }
                 }
@@ -721,11 +734,13 @@ private fun GatewayOnlineDot(online: Boolean) {
     )
 }
 
-/** wp-7 新建会话单 Agent 行：三态呈现（多主会话轮置灰终态拆除；iOS NewConversationAgentRow 同语义）。 */
+/** wp-7 新建会话单 Agent 行：三态呈现 + 单主线口径开卡/建卡文案（2026-11-29；iOS
+ *  NewConversationAgentRow 同语义——已有卡 agent 按钮呈「打开」，点按直连开卡）。 */
 @Composable
 private fun NewConversationAgentRow(
     gatewayId: String,
     agent: UiAgentRef,
+    hasCard: Boolean,
     state: NewConversationRowState,
     onCreate: () -> Unit,
 ) {
@@ -741,6 +756,12 @@ private fun NewConversationAgentRow(
                     fontSize = 11.sp,
                     color = LocalDesktopInk.current.textTertiary, // 原 0xFF888888（DSK-1 散写收敛）
                 )
+            } else if (hasCard && state == NewConversationRowState.IDLE) {
+                Text(
+                    "已有会话 · 点按打开",
+                    fontSize = 11.sp,
+                    color = LocalDesktopInk.current.textTertiary,
+                )
             }
         }
         if (state == NewConversationRowState.CREATING) {
@@ -752,7 +773,7 @@ private fun NewConversationAgentRow(
                 when (state) {
                     NewConversationRowState.SUBMITTED -> "已提交"
                     NewConversationRowState.CREATING -> "提交中…"
-                    else -> "新建"
+                    else -> if (hasCard) "打开" else "新建"
                 },
                 fontSize = 13.sp,
             )
@@ -765,10 +786,9 @@ private fun NewConversationAgentRow(
 /** 「已提交」瞬态键：gatewayId|agentId（iOS HubStore.entryKey 同格式，同 agent 跨网关互不影响）。 */
 internal fun conversationEntryKey(gatewayId: String, agentId: String): String = "$gatewayId|$agentId"
 
-/** 主线卡判据（多主会话轮 2026-11-16：原入口禁用门降级为**分流判据**，iOS HubStore.hasMainCard
- *  同型）——该 (gatewayId, agentId) 已有卡片 = 已有主线，submitCreate 据此分流 newMainSession
- *  写路径；false = 默认主线（mainSession=true，服务端 DISTINCT ON 聚合保证一 agent 至多一张
- *  默认主线卡）。 */
+/** 主线卡判据（单主线口径 2026-11-29：判据只服务「新建入口=开卡」——submitCreate 对已有卡
+ *  agent 开卡不建卡，v1.4.0「有卡=新开主线」写路径退役、服务端契约能力保留；iOS
+ *  HubStore.hasMainCard/existingConversationCard 同型）——该 (gatewayId, agentId) 已有卡片。 */
 internal fun hasMainCard(conversations: List<UiConversation>, gatewayId: String, agentId: String): Boolean =
     conversations.any { it.gatewayId == gatewayId && it.agentId == agentId }
 
@@ -780,7 +800,7 @@ internal enum class NewConversationRowState {
     /** 提交在途（单飞）。 */
     CREATING,
 
-    /** 可新建（无卡 = 默认主线 / 有卡 = 新开主线，分流在 submitCreate 经 [hasMainCard]）。 */
+    /** 可操作（无卡 = 新建默认主线；有卡 = 打开既有会话，单主线口径 2026-11-29）。 */
     IDLE,
 }
 

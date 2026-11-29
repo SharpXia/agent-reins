@@ -51,7 +51,7 @@ struct MacSplitRoot: View {
     var body: some View {
         NavigationSplitView(columnVisibility: sidebarVisibility) {
             sidebarList
-                .navigationTitle("AgentReins")
+                .navigationTitle(windowTitle)
                 .navigationSplitViewColumnWidth(min: 220, ideal: 260, max: 400)
         } detail: {
             detailColumn
@@ -261,6 +261,16 @@ struct MacSplitRoot: View {
     private var emptyStateHint: String {
         hub.sidebarVisible ? "从左侧边栏选择一个会话，或点右上角新建"
                            : "选择一个会话，或点右上角新建"
+    }
+
+    /// 窗口左上角标题（2026-11-29 用户反馈「左上角是 app name，要显示 agent name」）：
+    /// 当前选中会话的显示名（label 空 = agentId 兜底，与 HubConversationRow.title 同口径——
+    /// main 族卡即 agent 名）渲染进窗口工具栏左位；未选择会话/设置 tab 回落 app 名。
+    /// 绑定 selected 值对象变化自动刷新（切会话即换标题）。
+    private var windowTitle: String {
+        guard hub.selectedTab != 1, let c = hub.selected else { return "AgentReins" }
+        if !c.label.isEmpty { return c.label }
+        return c.agentId.isEmpty ? "AgentReins" : c.agentId
     }
 }
 

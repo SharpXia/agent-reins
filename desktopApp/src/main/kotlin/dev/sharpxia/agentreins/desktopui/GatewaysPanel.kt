@@ -86,6 +86,9 @@ import kotlinx.coroutines.launch
 internal fun GatewaysPanel(
     client: DefaultHubClient,
     agentGroups: DesktopAgentGroupStore,
+    /** 单主线口径（2026-11-29）：已有卡 agent 的新建入口=开卡——壳层回调切会话 pane（iOS
+     *  hub.open+selectedTab=0 同语义）；桌面壳 selectedId/pane 状态提升在此接线。 */
+    onOpenConversation: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val gateways by client.observeGateways().collectAsState(initial = emptyList())
@@ -98,17 +101,22 @@ internal fun GatewaysPanel(
     var createError by remember { mutableStateOf<String?>(null) }
 
     fun submitCreate(gatewayId: String, agentId: String) {
-        // iOS HubStore.createConversation 同守卫：提交中单飞。多主会话轮置灰门拆除——写路径按
-        // 主线卡判据分流（无卡 = 默认主线 mainSession=true adopt 不 fork；有卡 = 新开主线
-        // newMainSession=true，服务端以请求幂等键确定性派生 main-<idempotencyKey>，重试同键同会话）
+        // 单主线口径（2026-11-29，iOS HubStore.createConversation 同改）：已有卡 agent=开卡
+        // 不建卡（v1.4.0「有卡=新开主线」写路径退役，服务端契约能力保留 UI 不触达）；
+        // 无卡 = 默认主线（newMainSession=false，服务端 adopt 不 fork，重试同键同会话）。
+        val existing = conversations.firstOrNull { it.gatewayId == gatewayId && it.agentId == agentId }
+        if (existing != null) {
+            createError = null
+            onOpenConversation(existing.conversationId)
+            return
+        }
         if (creatingKey != null) return
         val key = conversationEntryKey(gatewayId, agentId)
-        val newMainSession = hasMainCard(conversations, gatewayId, agentId)
         createError = null
         creatingKey = key
         scope.launch {
             val ok = runCatching {
-                client.createConversation(gatewayId, agentId, null, newMainSession = newMainSession)
+                client.createConversation(gatewayId, agentId, null, newMainSession = false)
             }.map { it.commandId.isNotBlank() }.getOrDefault(false)
             creatingKey = null
             // 评审 L9：文案中性——网络不可达已入本地队列（PENDING_LOCAL）待自动重放、确定性
@@ -233,6 +241,7 @@ internal fun GatewaysPanel(
                                         rowState = newConversationRowState(
                                             row.gateway.gatewayId, row.agent.agentId, submittedKeys, creatingKey,
                                         ),
+                                        hasCard = hasMainCard(conversations, row.gateway.gatewayId, row.agent.agentId),
                                         onCreateConversation = { submitCreate(row.gateway.gatewayId, row.agent.agentId) },
                                         inGroup = true,
                                         onJoinGroup = { pickerTarget = row },
@@ -263,6 +272,7 @@ internal fun GatewaysPanel(
                         rowState = newConversationRowState(
                             row.gateway.gatewayId, row.agent.agentId, submittedKeys, creatingKey,
                         ),
+                        hasCard = hasMainCard(conversations, row.gateway.gatewayId, row.agent.agentId),
                         onCreateConversation = { submitCreate(row.gateway.gatewayId, row.agent.agentId) },
                         inGroup = false,
                         onJoinGroup = { pickerTarget = row },
@@ -692,6 +702,9 @@ private fun AgentRefRow(
     gatewayName: String,
     showGatewayName: Boolean,
     rowState: NewConversationRowState,
+    /** 单主线口径（2026-11-29）：已有卡 agent 行按钮呈「打开会话」（onCreateConversation →
+     *  submitCreate 内开卡返回），无卡 agent 呈「新建会话」。 */
+    hasCard: Boolean,
     onCreateConversation: () -> Unit,
     inGroup: Boolean,
     onJoinGroup: () -> Unit,
@@ -725,7 +738,7 @@ private fun AgentRefRow(
                     when (rowState) {
                         NewConversationRowState.SUBMITTED -> "已提交"
                         NewConversationRowState.CREATING -> "提交中…"
-                        NewConversationRowState.IDLE -> "新建会话"
+                        NewConversationRowState.IDLE -> if (hasCard) "打开会话" else "新建会话"
                     },
                     fontSize = 12.sp,
                 )
@@ -832,6 +845,7 @@ private fun GatewayCard(
                             rowState = newConversationRowState(
                                 gw.gatewayId, agent.agentId, submittedKeys, creatingKey,
                             ),
+                            hasCard = hasMainCard(conversations, gw.gatewayId, agent.agentId),
                             onCreateConversation = { onCreate(gw.gatewayId, agent.agentId) },
                             inGroup = isGrouped(agent.agentId),
                             onJoinGroup = { onJoinGroup(agent) },

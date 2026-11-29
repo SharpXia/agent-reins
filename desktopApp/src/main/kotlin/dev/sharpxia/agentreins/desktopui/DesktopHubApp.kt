@@ -2,6 +2,7 @@ package dev.sharpxia.agentreins.desktopui
 
 import androidx.compose.animation.Crossfade
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -10,7 +11,10 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -321,11 +325,11 @@ private fun HubShell(
     // （DefaultHubClient 注入 phaseSink），scheduler start/stop 重建不换源。
     val syncPhase by client.syncPhase.collectAsState()
 
-    Column(modifier = Modifier.fillMaxSize()) {
-        if (syncPhase != SyncPhase.Linked) {
-            SyncPhaseBanner(syncPhase)
-        }
-        Row(modifier = Modifier.weight(1f)) {
+    // wp-10 改版（2026-11-29 非结构性状态展示，iOS HubRootView ZStack 同改）：连接状态由
+    // 「顶部横条」改「顶层浮层胶囊」——横条出现/消失把整版内容下推回弹（消息同步对 UI 结构
+    // 干预过大），浮层零布局位移；醒目度随相位分级见 [SyncPhaseBanner]。
+    Box(modifier = Modifier.fillMaxSize()) {
+        Row(modifier = Modifier.fillMaxSize()) {
             Column(modifier = Modifier.width(340.dp).fillMaxHeight()) {
                 Surface(color = MaterialTheme.colorScheme.primary.copy(alpha = 0.08f)) {
                     Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp)) {
@@ -411,7 +415,15 @@ private fun HubShell(
                         )
                         // wp-11：网关与 Agent 独立页（observeGateways 零消费 → 结构化清单呈现）；
                         // 多网关轮：三段式分组（agentGroups 本地偏好 + AgentRefRow 新建会话 action）
-                        HubPane.Gateways -> GatewaysPanel(client, agentGroups)
+                        // 单主线口径（2026-11-29）：已有卡 agent 的新建入口=开卡——壳层回调切会话 pane
+                        HubPane.Gateways -> GatewaysPanel(
+                            client,
+                            agentGroups,
+                            onOpenConversation = { id ->
+                                selectedId = id
+                                pane = HubPane.Conversations
+                            },
+                        )
                         HubPane.Conversations -> {
                             val selected = selectedId?.let { id -> conversations.firstOrNull { it.conversationId == id } }
                             if (selected != null) {
@@ -447,40 +459,64 @@ private fun HubShell(
                 }
             }
         }
+        // wp-10 改版：连接状态浮层胶囊挂 ZStack(=Box) 顶层——出现/消失零布局位移（非结构性）。
+        if (syncPhase != SyncPhase.Linked) {
+            SyncPhaseBanner(
+                syncPhase,
+                modifier = Modifier.align(Alignment.TopCenter).padding(top = 8.dp),
+            )
+        }
     }
 }
 
 /**
- * wp-10：连接状态提示条（桌面端，挂 HubShell 顶部跨全宽）。非 Linked 相位常驻显示，
+ * wp-10 改版（2026-11-29 非结构性状态展示，iOS HubSyncStatusCapsule 同族同改）：连接状态
+ * **浮层胶囊**（挂 HubShell Box 顶层 TopCenter，出现/消失零布局位移）。非 Linked 相位显示，
  * 追平（Linked）自动消失——验收③「断网出现提示条、恢复后自动消失；410 重建期间显示重建态」。
- * 文案与 iOS HubSyncPhaseBanner 同族（两端体验 parity）：Catching = 引导/追平在途（灰面弱
- * 提示）；Reconnecting/Rebuilding/Superseded = 连接降级（琥珀警示面）。
+ * **醒目度随相位分级**：Catching（追平在途，最常见最轻）= 图标微标（灰面小胶囊转圈、无文字）；
+ * Reconnecting/Rebuilding/Superseded（连接降级，最重）= 琥珀警示胶囊 + 文案。令牌口径沿用
+ * （DSK-1：警示面 warningText 实底 + paper 字；追平灰面 surfaceTertiary + textSecondary）。
  */
 @Composable
-private fun SyncPhaseBanner(phase: SyncPhase) {
-    // 令牌域（DSK-1 清偿轮 2026-11-22）：对齐 iOS HubSyncPhaseBanner 状态色收口轮口径——
-    // 警示面走 warning 令牌对（原 0xFFB45309 散写降级橙 → warningText，文字 paper）；
-    // 追平灰面走 surfaceTertiary 薄底（原 0xFFE0E0E0 散写，iOS systemGray6 同灰面语义），
-    // 文字 textSecondary（原 0xFF555555）。
+private fun SyncPhaseBanner(phase: SyncPhase, modifier: Modifier = Modifier) {
     val ink = LocalDesktopInk.current
     val degraded = phase != SyncPhase.Catching
     val text = when (phase) {
         SyncPhase.Catching -> "正在同步…"
-        SyncPhase.Reconnecting -> "连接已断开，正在重连…"
+        SyncPhase.Reconnecting -> "重连中…"
         SyncPhase.Rebuilding -> "同步游标已失效，正在重建本地快照…"
         SyncPhase.Superseded -> "连接已被本机新会话接管，等待恢复…"
         SyncPhase.Linked -> return
     }
-    Surface(color = if (degraded) ink.warningText else ink.surfaceTertiary) {
+    Surface(
+        shape = RoundedCornerShape(percent = 50),
+        color = if (degraded) ink.warningText else ink.surfaceTertiary,
+        shadowElevation = 4.dp,
+        modifier = modifier,
+    ) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+            modifier = Modifier.padding(
+                horizontal = if (degraded) 12.dp else 8.dp,
+                vertical = 5.dp,
+            ),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(
-                text,
-                style = MaterialTheme.typography.bodySmall,
-                color = if (degraded) ink.paper else ink.textSecondary,
-            )
+            // 进度语义相位（Catching/Rebuilding）转圈；降级相位语义由琥珀面色承载（iOS 同族）。
+            if (phase == SyncPhase.Catching || phase == SyncPhase.Rebuilding) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(12.dp),
+                    strokeWidth = 1.5.dp,
+                    color = if (degraded) ink.paper else ink.textSecondary,
+                )
+            }
+            if (degraded) {
+                Text(
+                    text,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = ink.paper,
+                )
+            }
         }
     }
 }

@@ -13,15 +13,12 @@ struct HubRootView: View {
     @State private var hub = HubStore.shared
 
     var body: some View {
-        VStack(spacing: 0) {
-            // wp-10：连接提示条挂顶层（TabView 之上，跨 tab 常驻）：断连/重建/接管在途显示，
-            // 追平（linked）自动消失——wp-8 降级态面在连接维度的补位。
-            if hub.isLoggedIn, hub.syncBannerVisible {
-                HubSyncPhaseBanner(phase: hub.syncPhase)
-            }
+        // wp-10 改版（2026-11-29 非结构性状态展示）：连接状态由「顶层横条」改「ZStack 顶层
+        // 浮层胶囊」——横条出现/消失会推挤全部内容（消息同步对 UI 结构干预过大，用户反馈），
+        // 浮层零布局位移；醒目度随相位分级见 HubSyncStatusCapsule。去抖（syncBannerVisible）
+        // 与挂载条件不变。
+        ZStack(alignment: .top) {
             // tab 态在 HubStore（wp-13：通知点按需从任意 tab 带回会话栈），此处只绑定。
-            // #3（2026-11-07 二轮）：提示条改去抖显示（syncBannerVisible）——解锁/回前台的
-            // 快速重连（1–2s 追平）不再逐次弹条；首次登录 bootstrap / 真断线等慢同步照常显示。
             // Mac 大屏面（feature/mac-bigscreen-20261118）：真 NavigationSplitView 侧栏 +
             // 居中内容列（Mac/MacSplitRoot.swift，文件级 Catalyst 门控）——选中态复用 store
             // 既有 selectedTab/selected，⌘,/⌘N、通知点跳、dev 探针四路入口零改动直通；
@@ -38,7 +35,12 @@ struct HubRootView: View {
                     .tag(1)
             }
             #endif
+            if hub.isLoggedIn, hub.syncBannerVisible {
+                HubSyncStatusCapsule(phase: hub.syncPhase)
+                    .zIndex(1)
+            }
         }
+        .animation(.easeInOut(duration: 0.22), value: hub.syncBannerVisible)
         .environment(hub)
         .task {
             if ProcessInfo.processInfo.environment["AGENTREINS_DEV_TAB"] == "settings" { hub.selectedTab = 1 }
@@ -175,25 +177,27 @@ private func devScrollProbe() async {
     }
 }
 
-/// wp-10：连接状态提示条（iOS 顶层挂载，HubRootView 的 TabView 之上）。非 linked 相位常驻
-/// 显示，追平（linked）自动消失——验收③「断网出现提示条、恢复后自动消失；410 重建期间显示
-/// 重建态」。文案与桌面 SyncPhaseBanner 同族（两端体验 parity）：catching = 引导/追平在途
-/// （灰面弱提示）；reconnecting / rebuilding / superseded = 连接降级（琥珀警示面）。
-/// 2026-11-22 状态色收口轮：警示面对改 warningText 实底 + paper 字（footnote 13pt 需 4.5:1
-/// ——warningText 对 warningSubtle 薄底 light 实测仅 4.24:1 不达，warningText 实底对
-/// paper light 4.55 / dark 6.82 双端达标；警示语义由面色承载）。
-struct HubSyncPhaseBanner: View {
+/// wp-10：连接状态浮层胶囊（2026-11-29 非结构性改版，用户反馈「消息同步和更新对 UI 高度
+/// 干预太大」——原 HubSyncPhaseBanner 顶层横条出现/消失把全部内容下推回弹，属结构性干预；
+/// 改 ZStack 顶层浮体零布局位移）。**醒目度随相位分级**：
+/// - catching（追平在途，最常见最轻）= 图标微标（灰面小胶囊、无文字、转圈）；
+/// - reconnecting（断线重连）= 警示胶囊 + 短文案；
+/// - rebuilding / superseded（游标失效重建/被接管，最重）= 警示胶囊 + 长文案。
+/// 文案与桌面 SyncPhaseBanner 同族（两端体验 parity）；挂载点 = HubRootView ZStack 顶层
+/// （iOS TabView / Mac SplitRoot 之上），2.5s 去抖（syncBannerVisible）不变：解锁/回前台的
+/// 快速重连（1–2s 追平）不弹。2026-11-22 状态色收口轮令牌口径沿用（警示面 warningText
+/// 实底 + paper 字，双端对比度达标）。
+struct HubSyncStatusCapsule: View {
     let phase: String
-    // 令牌域（2026-11-22 状态色收口轮）：警示面走 warning 令牌对，不再散写 Color.orange。
+    // 令牌域：警示面走 warning 令牌对，不散写 Color.orange。
     @Environment(\.inkColors) private var ink
 
     /// #7（2026-11-06 UX 轮）：非 linked 相位的同步 icon 持续旋转——用户可感知「在动 =
-    /// 加载中」；wifi.slash/superseded 静态（语义是状态不是进度）。repeatForever 驱动，
-    /// 横条随 linked 消失时动画随视图一并卸载。
+    /// 加载中」；wifi.slash/superseded 静态（语义是状态不是进度）。
     @State private var spinning = false
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             if rotates {
                 Image(systemName: iconName)
                     .rotationEffect(.degrees(spinning ? 360 : 0))
@@ -205,17 +209,23 @@ struct HubSyncPhaseBanner: View {
             } else {
                 Image(systemName: iconName)
             }
-            Text(text)
-            Spacer(minLength: 0)
+            if showsText {
+                Text(text)
+            }
         }
-        .font(.footnote)
+        .font(.caption)
         .foregroundStyle(foregroundColor)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(backgroundColor)
+        .padding(.horizontal, showsText ? 12 : 9)
+        .padding(.vertical, 5)
+        .background(
+            Capsule()
+                .fill(backgroundColor)
+                .shadow(color: .black.opacity(0.14), radius: 5, y: 1)
+        )
+        .padding(.top, 6)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("连接状态：\(text)")
+        .transition(.opacity.combined(with: .move(edge: .top)))
     }
 
     /// 进度语义相位（转圈）；状态语义相位（wifi.slash/superseded）不转。
@@ -223,9 +233,12 @@ struct HubSyncPhaseBanner: View {
         phase == "catching" || phase == "rebuilding"
     }
 
+    /// catching = 微标档不渲染文字（可读性靠转圈+读屏锚）；其余相位渲染文案。
+    private var showsText: Bool { phase != "catching" }
+
     private var text: String {
         switch phase {
-        case "reconnecting": return "连接已断开，正在重连…"
+        case "reconnecting": return "重连中…"
         case "rebuilding": return "同步游标已失效，正在重建本地快照…"
         case "superseded": return "连接已被本机新会话接管，等待恢复…"
         case "catching": return "正在同步…"
@@ -243,7 +256,7 @@ struct HubSyncPhaseBanner: View {
     }
 
     private var backgroundColor: Color {
-        phase == "catching" ? Color(.systemGray6) : ink.warningText
+        phase == "catching" ? Color(.systemGray6).opacity(0.96) : ink.warningText
     }
 
     private var foregroundColor: Color {
@@ -356,13 +369,14 @@ struct HubHomeView: View {
     }
 }
 
-/// wp-11：新建会话入口页（#16 写路径；多主会话轮 2026-11-16 四态改，v1.4.0）。
+/// wp-11：新建会话入口页（#16 写路径；单主线口径改版 2026-11-29）。
 ///
-/// - 入口**常开**（不再只对无主线卡 agent 开放）：无主线卡 agent → 默认主线
-///   （newMainSession=false，mainSession=true，sessionKey=agent:<agentId>:main adopt 不 fork，
-///   新 session 兜底成卡）；已有主线卡 agent → 新建主会话（newMainSession=true，服务端以请求
-///   幂等键确定性派生 agent:<agentId>:main-<idempotencyKey>，新主线独立成卡）；
-/// - 分流判据在 HubStore.createConversation（hasMainCard），本页行按判据换文案与图标；
+/// - 入口**常开**：无卡 agent → 点行确认后建默认主线（newMainSession=false，
+///   mainSession=true，sessionKey=agent:<agentId>:main adopt 不 fork，新 session 兜底成卡）；
+///   已有卡 agent → 点行直接开卡（v1.4.0 多主会话「有卡=新开主线」写路径退役——服务端
+///   契约能力保留、客户端 UI 不再触达，见 HubStore.createConversation 注）；
+/// - 开卡/建卡判据在行内（existingConversationCard / createConversation），本页行按判据换
+///   文案与图标；
 /// - 提交失败（回执 null = 提交未送达或被服务端拒绝）显式降级态可重试，不静默。
 // private→internal（feature/mac-bigscreen-20261118）：sheet 挂载点随 Mac 分栏根迁移，
 // Mac/MacSplitRoot.swift 需跨文件复用本类型——纯可见性放宽，零行为差。
@@ -443,20 +457,21 @@ struct NewConversationSheet: View {
     }
 }
 
-/// wp-11：新建会话入口的单 agent 行——多主会话轮四态（2026-11-16）：可新建（默认主线）/
-/// 可新建（新建主会话，已有主线卡）/ 提交中 / 已提交等待成卡（成卡即清瞬态回 IDLE 可再次
-/// 新建——watchGateways 减法收敛；不再有「已有主线卡置灰」终态）。
+/// wp-11：新建会话入口的单 agent 行——**单主线口径**（2026-11-29，用户拍板「一个 agent 只留
+/// 一条 main 会话，测试建独立 agent」）：无卡 agent → 点行确认后建默认主线（newMainSession=
+/// false，服务端 adopt 不 fork）；已有卡 agent → 点行直接开卡（不建卡不确认——开卡无副作用，
+/// v1.4.0 的「新建主会话」写路径退役）。提交失败显式降级态可重试，不静默。
 private struct NewConversationAgentRow: View {
     @State private var hub = HubStore.shared
+    @Environment(\.dismiss) private var dismiss
     // 令牌域（2026-11-22 状态色收口轮）：交互图形走 accent 令牌（铁律④），不散写 .blue。
     @Environment(\.inkColors) private var ink
     let gateway: UiGateway
     let agent: UiAgentRef
-    /// v1.4.0 追补（2026-11-16 用户反馈「新建 agent 会话太容易误触」）：点行先确认再建——
-    /// 每次新建都是真建一张独立卡（幂等键派生 newMainSession 语义），确认层防手滑连建。
+    /// 无卡 agent 的新建确认（v1.4.0 追补防手滑连建保留；有卡 agent 开卡无副作用不设确认）。
     @State private var confirming = false
 
-    private var hasMainCard: Bool { hub.hasMainCard(gatewayId: gateway.gatewayId, agentId: agent.agentId) }
+    private var hasCard: Bool { hub.hasMainCard(gatewayId: gateway.gatewayId, agentId: agent.agentId) }
     private var submitted: Bool {
         hub.createdConversationFor.contains("\(gateway.gatewayId)|\(agent.agentId)")
     }
@@ -465,20 +480,25 @@ private struct NewConversationAgentRow: View {
 
     var body: some View {
         Button {
-            confirming = true
+            if let card = hub.existingConversationCard(gatewayId: gateway.gatewayId, agentId: agent.agentId) {
+                hub.open(card)
+                hub.selectedTab = 0
+                dismiss()
+            } else {
+                confirming = true
+            }
         } label: {
             HStack(spacing: 8) {
-                Image(systemName: hasMainCard ? "plus.square.on.square" : "plus.circle.fill")
+                Image(systemName: hasCard ? "bubble.left.fill" : "plus.circle.fill")
                     .foregroundStyle(ink.accent)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
                     if submitted {
                         Text("已提交 · 卡片校准后入列（或重进列表）")
                             .font(.caption2).foregroundStyle(.secondary)
-                    } else if hasMainCard {
-                        // :367 文案替换（多主会话轮）：已有卡 agent 行内常驻说明，点按即新建主会话
-                        Text("已有主线卡 · 点按新建一条主线会话")
-                            .font(.caption2).foregroundStyle(.secondary).lineLimit(2)
+                    } else if hasCard {
+                        Text("已有会话 · 点按打开")
+                            .font(.caption2).foregroundStyle(.secondary)
                     }
                 }
                 Spacer()
@@ -488,20 +508,18 @@ private struct NewConversationAgentRow: View {
             }
         }
         .disabled(hub.creatingConversation || submitted)
-        .accessibilityHint(submitted
-            ? "已提交，等待校准成卡"
-            : (hasMainCard ? "新建该 Agent 的一条主线会话" : "新建该 Agent 的会话"))
+        .accessibilityHint(hasCard ? "打开该 Agent 的会话" : "新建该 Agent 的会话")
         .confirmationDialog(
-            hasMainCard ? "为「\(title)」新建主会话？" : "为「\(title)」新建会话？",
+            "为「\(title)」新建会话？",
             isPresented: $confirming,
             titleVisibility: .visible
         ) {
-            Button(hasMainCard ? "新建主会话" : "新建会话") {
+            Button("新建会话") {
                 hub.createConversation(gatewayId: gateway.gatewayId, agentId: agent.agentId)
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("每次新建都会创建一张独立的会话卡（多个主会话互不干扰）。")
+            Text("将为该 Agent 建立默认主线会话（已有会话的 Agent 会直接打开而不重复建卡）。")
         }
     }
 }
@@ -4353,7 +4371,6 @@ struct GatewaysView: View {
     /// 「新建会话/主会话」确认目标（v1.4.0 追补 2026-11-16：菜单相邻「管理会话」，手滑
     /// 即真建一张卡——每点一次新幂等键真建，确认层防误触）。
     @State private var createTarget: AgentRefKey?
-    @State private var createTargetHasMain = false
     @State private var createTargetTitle = ""
     /// 分组节头改名（alert TextField 载体；nil = 关）。
     @State private var renamingGroupId: String?
@@ -4415,17 +4432,18 @@ struct GatewaysView: View {
         .sheet(item: $sessionManagerTarget) { key in
             SessionManagerSheet(target: key)
         }
-        // 「新建会话/主会话」确认层（v1.4.0 追补 2026-11-16）：与「管理会话…」菜单相邻，
-        // 手滑即真建一张卡——确认后才走 createConversation。
+        // 「新建会话」确认层（v1.4.0 追补 2026-11-16 防手滑保留；单主线口径 2026-11-29）：
+        // 菜单项对已有卡 agent 显示「打开会话」——点菜单即直接开卡不进本确认层（见菜单项）；
+        // 本确认层只服务无卡 agent 的新建。确认后才走 createConversation。
         .confirmationDialog(
-            createTargetHasMain ? "为「\(createTargetTitle)」新建主会话？" : "为「\(createTargetTitle)」新建会话？",
+            "为「\(createTargetTitle)」新建会话？",
             isPresented: Binding(
                 get: { createTarget != nil },
                 set: { if !$0 { createTarget = nil } }
             ),
             titleVisibility: .visible
         ) {
-            Button(createTargetHasMain ? "新建主会话" : "新建会话") {
+            Button("新建会话") {
                 if let t = createTarget {
                     hub.createConversation(gatewayId: t.gatewayId, agentId: t.agentId)
                 }
@@ -4433,7 +4451,7 @@ struct GatewaysView: View {
             }
             Button("取消", role: .cancel) { createTarget = nil }
         } message: {
-            Text("每次新建都会创建一张独立的会话卡（多个主会话互不干扰）。")
+            Text("将为该 Agent 建立默认主线会话（已有会话的 Agent 会直接打开而不重复建卡）。")
         }
         .alert("分组改名", isPresented: Binding(
             get: { renamingGroupId != nil },
@@ -4586,8 +4604,8 @@ struct GatewaysView: View {
     }
 
     /// agent 行（组内/未分组/网关卡内三处共用）+ contextMenu：加入分组…（组选择器 + 新建组
-    /// 入口）/ 移出分组（组员资格行）/ 新建会话（多主会话轮入口常开：无主线卡=默认主线、
-    /// 已有主线卡=新建主会话，与 NewConversationSheet 行同写路径语义）/ 管理会话…（v1.4.0
+    /// 入口）/ 移出分组（组员资格行）/ 新建会话（单主线口径 2026-11-29：无卡=确认后建默认
+    /// 主线；已有卡=直接开卡，与 NewConversationSheet 行同写路径语义）/ 管理会话…（v1.4.0
     /// SessionManagerSheet：#28 全量清单，rename 仅主线族行）。
     private func agentRow(_ gateway: UiGateway, _ agent: UiAgentRef, showGatewayCaption: Bool) -> some View {
         HStack(spacing: 6) {
@@ -4612,14 +4630,21 @@ struct GatewaysView: View {
                     hub.agentGroups.removeMember(gatewayId: gateway.gatewayId, agentId: agent.agentId)
                 } label: { Label("移出分组", systemImage: "folder.badge.minus") }
             }
-            Button {
-                createTargetHasMain = hub.hasMainCard(gatewayId: gateway.gatewayId, agentId: agent.agentId)
-                createTargetTitle = agent.label.isEmpty ? agent.agentId : agent.label
-                createTarget = AgentRefKey(gatewayId: gateway.gatewayId, agentId: agent.agentId)
-            } label: {
-                Label(hub.hasMainCard(gatewayId: gateway.gatewayId, agentId: agent.agentId)
-                      ? "新建主会话" : "新建会话",
-                      systemImage: "plus.message")
+            if let card = hub.existingConversationCard(gatewayId: gateway.gatewayId, agentId: agent.agentId) {
+                // 已有卡 agent：菜单项即开卡（无副作用不进确认层；createTarget 确认层只服务无卡新建）
+                Button {
+                    hub.open(card)
+                    hub.selectedTab = 0
+                } label: {
+                    Label("打开会话", systemImage: "bubble.left")
+                }
+            } else {
+                Button {
+                    createTargetTitle = agent.label.isEmpty ? agent.agentId : agent.label
+                    createTarget = AgentRefKey(gatewayId: gateway.gatewayId, agentId: agent.agentId)
+                } label: {
+                    Label("新建会话", systemImage: "plus.message")
+                }
             }
             Button {
                 sessionManagerTarget = AgentRefKey(gatewayId: gateway.gatewayId, agentId: agent.agentId)

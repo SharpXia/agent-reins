@@ -82,6 +82,12 @@ struct InkColors {
     /// light 0xE9E9E9 ≈ 系统 quaternarySystemFill 惯用档；dark 0x2E2E2E ≈ controlFace
     /// 同族。两模式与各自侧栏底的差即选中态的全部视觉强度。
     let selectionFill: Color
+    /// 用户消息气泡面（2026-11-30 深色模式可读性轮）：**原实现 `Color.accentColor.opacity(0.24)`
+    /// 是铁律①/④ 禁止的 accent 劫持字面量**——全局 tint=ink 单色，深色下解出近白 @24% 叠系统
+    /// 底 ≈ 0x525252 中灰，叠加正文色缺失（SelectableBodyText 黑字）即「灰底黑字」2.2:1 不可读。
+    /// 取值 = selectionFill 同值（侧栏选中面同族克制灰，用户点名「参考会话栏配色」）；独立令牌
+    /// 防语义漂移。对 ink 正文 12.46:1（dark）/ 13.70:1（light），WCAG AAA。
+    let userBubbleFace: Color
     /// 侧栏行主文字（标题/图标）。**选中与未选中同值**（2026-11-23 Mac 焦点侧栏终版修复轮）：
     /// light 0x1C1C1C / dark 0xF5F5F5，对 selectionFill 14.04 / 12.46:1，对明暗侧栏底
     ///（亮 0xE4E4E4~0xF8F8F8 / 暗 0x1A1A1A~0x3A3A3A 区间）最小 13.40 / 10.43:1（python3
@@ -145,6 +151,7 @@ struct InkColors {
             awaitingSubtle: Color(hex: 0x1680F3, alpha: 0x17),
             accent: Color(hex: 0x0A61BC),              // 链接/交互强调；paper 5.93:1 / 气泡面 5.30 / 卡面 4.74
             selectionFill: Color(hex: 0xE9E9E9),       // 近页面克制灰（≈quaternarySystemFill 档）
+            userBubbleFace: Color(hex: 0xE9E9E9),      // 用户气泡面（=selectionFill 同值；对 ink 13.70:1）
             sidebarText: Color(hex: 0x1C1C1C),         // 14.04:1 on selectionFill；侧栏底区间最小 13.40（选中/未选中同值）
             sidebarTextMuted: Color(hex: 0x5E5E5E),    //  5.34:1 on selectionFill；侧栏底区间最小 5.10
             controlFace: Color(hex: 0xFFFFFF),
@@ -191,6 +198,7 @@ struct InkColors {
             awaitingSubtle: Color(hex: 0x1884FC, alpha: 0x12),
             accent: Color(hex: 0x4D9BFF),              // =infoText 同值；paper 6.64:1 / 气泡面 6.11 / 卡面 5.51
             selectionFill: Color(hex: 0x2E2E2E),       // 近页面克制灰（controlFace 同族提亮档）
+            userBubbleFace: Color(hex: 0x2E2E2E),      // 用户气泡面（=selectionFill 同值；对 ink 12.46:1）
             sidebarText: Color(hex: 0xF5F5F5),         // 12.46:1 on selectionFill；侧栏底区间最小 10.43（选中/未选中同值）
             sidebarTextMuted: Color(hex: 0xB0B0B0),    //  6.26:1 on selectionFill；侧栏底区间最小 5.24
             controlFace: Color(hex: 0x2A2A2A),

@@ -3294,7 +3294,7 @@ private final class ScrollProbeBox {
                                 // Catalyst 选择通道（2026-11-30）：SwiftUI textSelection 在
                                 // 本构建对消息行不启用（探针实锤），正文换 UITextView 通道。
                                 #if targetEnvironment(macCatalyst)
-                                if let attr = SelectableBodyText.assembled(m.content) {
+                                if let attr = SelectableBodyText.assembled(m.content, ink: ink) {
                                     SelectableBodyText(attr: attr)
                                 } else {
                                     Text(m.content)
@@ -3350,7 +3350,7 @@ private final class ScrollProbeBox {
                             // 空格，/model 等逐行回显被压成一团）；不走路由/打字机，整段即时呈现。
                             // Catalyst 选择通道同正文（见 SelectableBodyText 注）。
                             #if targetEnvironment(macCatalyst)
-                            if let attr = SelectableBodyText.assembled(m.content) {
+                            if let attr = SelectableBodyText.assembled(m.content, ink: ink) {
                                 SelectableBodyText(attr: attr)
                             } else {
                                 Text(m.content)
@@ -3366,7 +3366,7 @@ private final class ScrollProbeBox {
                             // Catalyst 选择通道（2026-11-30）：纯文本/列表/代码块正文走 UITextView
                             // 可选通道；含表格/图片/details 富块回落 SwiftUI 渲染（富块选择留后续轮）。
                             #if targetEnvironment(macCatalyst)
-                            if let attr = SelectableBodyText.assembled(m.content) {
+                            if let attr = SelectableBodyText.assembled(m.content, ink: ink) {
                                 SelectableBodyText(attr: attr)
                             } else {
                                 MarkdownView(
@@ -3394,7 +3394,13 @@ private final class ScrollProbeBox {
                                 Color.clear
                             } else {
                                 RoundedRectangle(cornerRadius: 16)
-                                    .fill(m.role == "user" ? Color.accentColor.opacity(0.24) : ink.surfaceTertiary)
+                                    // 用户气泡面=专用令牌（2026-11-30 深色可读性轮）：原
+                                    // Color.accentColor.opacity(0.24) 是 accent 劫持字面量
+                                    //（铁律①/④）——深色解出近白 @24% ≈0x525252 灰底 + 正文色
+                                    // 缺失黑字 = 2.2:1 不可读（探针+实抓像素双实锤）。现取
+                                    // userBubbleFace（=selectionFill 同族，用户点名参考会话栏），
+                                    // 正文 ink 显式对（SelectableBodyText.assembled 传 ink）。
+                                    .fill(m.role == "user" ? ink.userBubbleFace : ink.surfaceTertiary)
                             }
                         }
                     )
@@ -3640,6 +3646,13 @@ private final class ScrollProbeBox {
 /// （UIKit 不认 SwiftUI/Foundation 的 intent key，粗/斜/行内码须显式 UIFont）；**table/
 /// image/details 富块返回 nil 回落 SwiftUI 渲染路径**（这些块的选择留后续轮）。组装按
 /// content 串 NSCache 缓存（body 每帧求值，parse 既有缓存 + 组装单点缓存双保险）。
+///
+/// **正文色显式入参（2026-11-30 深色可读性轮，探针实锤）**：初版 `build()` 把 `AttributedString`
+/// 转 `NSMutableAttributedString` 后只补字体、**从未把 baseAttrs（含 `.foregroundColor`）落进
+/// 正文 run**——attributedText 缺前景色属性的 run 在深色模式下渲染为**黑色**（探针行 D：
+/// trait=dark、UIColor.label 解析=纯白，同页无前景 run 仍黑）——「灰底黑字 2.2:1」即此。
+/// 现色值一律由调用侧 ink 令牌显式传入（UIColor(ink.ink)，与 SwiftUI 行同源同值），缓存键
+/// 带 scheme 前缀（换色切档即换串）。
 struct SelectableBodyText: UIViewRepresentable {
     let attr: NSAttributedString
     @Environment(\.inkColors) private var ink
@@ -3647,9 +3660,11 @@ struct SelectableBodyText: UIViewRepresentable {
     private static let cache = NSCache<NSString, NSAttributedString>()
 
     /// 块产物 → 可选择 NSAttributedString；nil = 含富块（table/image/details），调用侧
-    /// 回落 SwiftUI 渲染。
-    static func assembled(_ content: String) -> NSAttributedString? {
-        if let hit = cache.object(forKey: content as NSString) { return hit }
+    /// 回落 SwiftUI 渲染。`ink` = 调用侧环境令牌（正文/行内码底色唯一来源，scheme 切档
+    /// 由缓存键区分）。
+    static func assembled(_ content: String, ink: InkColors) -> NSAttributedString? {
+        let cacheKey = "\(ink.isDark ? "D" : "L")|\(content)" as NSString
+        if let hit = cache.object(forKey: cacheKey) { return hit }
         let blocks = LiteMarkdownCache.blocks(content)
         let out = NSMutableAttributedString()
         let base = UIFont.systemFont(ofSize: 15)
@@ -3657,7 +3672,7 @@ struct SelectableBodyText: UIViewRepresentable {
         para.lineSpacing = 4
         let baseAttrs: [NSAttributedString.Key: Any] = [
             .font: base, .paragraphStyle: para,
-            .foregroundColor: UIColor.label,
+            .foregroundColor: UIColor(ink.ink),
         ]
         for block in blocks {
             if out.length > 0 { out.append(NSAttributedString(string: "\n", attributes: baseAttrs)) }
@@ -3678,7 +3693,7 @@ struct SelectableBodyText: UIViewRepresentable {
             case let .code(code, _):
                 var mono = baseAttrs
                 mono[.font] = UIFont.monospacedSystemFont(ofSize: 13, weight: .regular)
-                mono[.backgroundColor] = UIColor.tertiarySystemFill
+                mono[.backgroundColor] = UIColor(ink.surfaceTertiary)
                 out.append(NSAttributedString(string: code, attributes: mono))
             case .rule:
                 out.append(NSAttributedString(string: "———", attributes: baseAttrs))
@@ -3687,14 +3702,16 @@ struct SelectableBodyText: UIViewRepresentable {
             }
         }
         guard out.length > 0 else { return nil }
-        cache.setObject(out, forKey: content as NSString)
+        cache.setObject(out, forKey: cacheKey)
         return out
     }
 
     /// inlinePresentationIntent → 显式 font（UIKit 不认 intent key：粗/斜/行内码手工映射）。
+    /// **baseAttrs 必须落全串**（前景色/段落Style 补缺）——初版漏这步即深色黑字根因（见类型注）。
     private static func build(_ s: AttributedString, baseAttrs: [NSAttributedString.Key: Any]) -> NSAttributedString {
         let out = NSMutableAttributedString(s)
         let base = UIFont.systemFont(ofSize: 15)
+        out.addAttributes(baseAttrs, range: NSRange(location: 0, length: out.length))
         out.enumerateAttribute(
             NSAttributedString.Key("NSInlinePresentationIntent"),
             in: NSRange(location: 0, length: out.length),

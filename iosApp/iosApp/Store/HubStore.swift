@@ -1100,16 +1100,45 @@ final class HubStore {
     /// OpenClaw 等网关的回复整条经 message.created 落库、没有 delta，只给流式行做打字机
     /// 时这类回复全程零逐字（「流式输出粗糙」真根因）。观测状态在账本内（按会话记已知
     /// 行，首帧 = 历史加载不算新到），本处只做字段映射。
+    /// 指令回复跳过（2026-11-30 用户口径）：前置用户行以 / 开头（斜杠命令）→ 该助手行
+    /// skipTyping=true 不登记，整段直出——打字机逐字揭示会把 JSON 操作框的嗅探窗口打散
+    /// （前缀非法 JSON 只能走纯文本），且指令回显是即时输出、逐字无意义。
     private func noteTypewriterArrivals(_ list: [UiMessage]) {
+        var lastUserWasSlash = false
+        let candidates = list.map { m -> TypewriterHandoff.ArrivalCandidate in
+            defer {
+                if m.role == "user" {
+                    lastUserWasSlash = m.content.trimmingCharacters(in: .whitespaces).hasPrefix("/")
+                }
+            }
+            let skip = m.role == "assistant" && lastUserWasSlash
+            return TypewriterHandoff.ArrivalCandidate(
+                messageId: m.messageId, role: m.role, state: m.state, ts: m.ts,
+                contentCount: m.content.count,
+                skipTyping: skip,
+            )
+        }
         TypewriterHandoff.shared.observeMessages(
             conversationId: selected?.conversationId ?? "",
-            list.map {
-                TypewriterHandoff.ArrivalCandidate(
-                    messageId: $0.messageId, role: $0.role, state: $0.state, ts: $0.ts,
-                    contentCount: $0.content.count,
-                )
-            }
+            candidates,
         )
+    }
+
+    /// 指令回复行集合（2026-11-30 指令回复直出轮，行渲染面）：前置用户行以 / 开头的助手行
+    /// ——渲染改纯文本直出（Text 保换行；Markdown 渲染会把单换行折叠成空格，指令回显的
+    /// 逐行输出被压成一团），JSON 操作框行（cardHit）不受此影响照常走卡。随消息列表每帧
+    /// 重算（单趟扫描，行数量级百，成本可忽略）。
+    static func commandReplyIds(of list: [UiMessage]) -> Set<String> {
+        var result = Set<String>()
+        var lastUserWasSlash = false
+        for m in list {
+            if m.role == "user" {
+                lastUserWasSlash = m.content.trimmingCharacters(in: .whitespaces).hasPrefix("/")
+            } else if m.role == "assistant", lastUserWasSlash {
+                result.insert(m.messageId)
+            }
+        }
+        return result
     }
 
     /// 空时间线自动回灌（2026-11-10 加载更早修复轮「进会话首屏不空」）：快照尾页整带被显示
@@ -1529,6 +1558,18 @@ final class HubStore {
     func deleteLocalMessage(_ m: UiMessage) {
         guard let c = selected else { return }
         bridge.hubDeleteLocalMessage(conversationId: c.conversationId, messageId: m.messageId)
+    }
+
+    /// 失败行点击重发（2026-11-30 用户口径「发送失败点击重发」）：新意图新键（ADR-07，
+    /// 同行菜单「重发」语义）——先清本机失败行（旧行留在时间线会与新发内容重复），再按原
+    /// 正文走常规发送链（新乐观行 + 新幂等键）。判据同行菜单 canResend：失败的用户行且
+    /// 正文非空（助手失败行无对应命令面，空正文重发无意义）。
+    func resendFailed(_ m: UiMessage) {
+        guard m.role == "user",
+              m.uiState == "failed" || m.state == "failed",
+              !m.content.isEmpty else { return }
+        deleteLocalMessage(m)
+        send(m.content)
     }
 
     /// 消费 own-send 贴底信号（timeline 专用；读后即清，仅触发一次滚动）。

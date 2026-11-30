@@ -593,6 +593,8 @@ struct HubConversationRow: View {
             // DONE 呈现=已知边界⑧（ERROR 全覆盖在聊天页）。帧门控在组件内（TimelineView
             // 20fps paused:!visible，onAppear/onDisappear 自维护，批次1）；motionEnabled 接
             // 形象档总开关（hub.avatar.profile，AvatarProfileModel.motionEnabled，off 档组件内不建循环）。
+            // 未读数原点（2026-11-30 用户口径）：徽标自行尾迁到头像右上角（IM 惯例位），
+            // 行尾不再占位。
             BotCharacterView(
                 seed: botSeedFor(c.conversationId),
                 state: botStateFor(
@@ -610,6 +612,20 @@ struct HubConversationRow: View {
                 faceFactorsOverride: avatarOverride?.faceFactors,
                 paletteIndexOverride: avatarOverride.flatMap { AgentTintName.allCases.firstIndex(of: $0.paletteName) },
             )
+            .overlay(alignment: .topTrailing) {
+                if c.unread > 0 {
+                    Text("\(c.unread)")
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        // 2026-11-22 状态色收口轮令牌沿用：infoText 实底 + paper 字（4.94/6.64:1）
+                        .background(Capsule().fill(ink.infoText))
+                        .foregroundStyle(ink.paper)
+                        // 原点骑角：右上角外飘一半，压在头像圆肩上（IM 惯例）；>99 折叠 99+
+                        .offset(x: 9, y: -4)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.6)
+                }
+            }
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text(title)
@@ -640,16 +656,7 @@ struct HubConversationRow: View {
                 }
             }
             Spacer()
-            if c.unread > 0 {
-                Text("\(c.unread)")
-                    .font(.caption2.bold())
-                    .padding(.horizontal, 7).padding(.vertical, 3)
-                    // 2026-11-22 状态色收口轮：徽标对收口 infoText+paper（caption2.bold 需
-                    // 4.5:1——原 .blue+白字 light 4.0/dark 3.65 不达；paper 对 infoText
-                    // light 4.94 / dark 6.64 实测达标），徽标语言全仓统一实底胶囊。
-                    .background(Capsule().fill(ink.infoText))
-                    .foregroundStyle(ink.paper)
-            }
+            // 未读徽标已迁头像右上角（2026-11-30 用户口径），行尾不再渲染。
         }
         .padding(.vertical, 2)
         // 选中/按压底面不在此：Mac 侧栏由 MacSidebarRow 单层自绘（见 Mac/MacSplitRoot.swift
@@ -1045,6 +1052,13 @@ struct HubChatView: View {
         .padding(.horizontal, 14).padding(.top, 10)
     }
 
+    /// 指令回复行集合（2026-11-30 指令回复直出轮）：前置用户行以 / 开头的助手行——渲染
+    /// 纯文本直出 + 不走打字机（见 HubStore.commandReplyIds 注）。时间线 body 每帧算一次
+    /// （单趟扫描）供 ForEach 逐行 O(1) 查询，不做行内重复扫描。
+    private var commandReplyIds: Set<String> {
+        HubStore.commandReplyIds(of: hub.messages)
+    }
+
     /// #2'（2026-11-07 二轮，x总改版）：「工作过程」披露条整体撤显示——进行中信号收敛到回复
     /// 占位行（「正在思考…/xx 正在处理中…」动画文案，见 HubMessageRow）；workActivity 数据面
     /// 保留（isThinkingNow 判定依赖）。
@@ -1130,6 +1144,7 @@ struct HubChatView: View {
                             m: m,
                             conversationId: conv.conversationId,
                             cardHit: interactiveCard?.messageId == m.messageId ? interactiveCard : nil,
+                            isCommandReply: commandReplyIds.contains(m.messageId),
                             onDelete: { pendingDeleteMessage = m },
                             onOpenImages: { pages, idx in openViewer(pages, index: idx) },
                             // 自检轮 R1-6：跨行互斥坑位与上抛写入面（见 linkBubbleMessageId 注）。
@@ -3103,6 +3118,11 @@ private final class ScrollProbeBox {
     /// 非 nil = 本行是最新一次裸交互命令交换的回复行——就地渲染对应交互卡**替代原回复
     /// 文本**（models → REST #22 模型卡；options → 通用选项卡）。
     var cardHit: HubChatView.InteractiveCardHit? = nil
+    /// 指令回复行（2026-11-30 指令回复直出轮）：前置用户行以 / 开头的助手行——渲染改纯
+    /// 文本直出（Text 保换行；Markdown 渲染把单换行折叠成空格，指令回显逐行输出被压成
+    /// 一团）+ 不走打字机（即时输出逐字无意义）。集合在 HubChatView 每帧单趟扫描
+    /// （HubStore.commandReplyIds），行级只读标志。
+    let isCommandReply: Bool
     /// #3（2026-11-07 UX 轮）：删除入口回调——二次确认弹层挂在会话页（pendingDeleteMessage），
     /// 行内只负责发起，不自带弹层（LazyVStack 行级弹层生命周期不可靠）。
     let onDelete: () -> Void
@@ -3132,6 +3152,7 @@ private final class ScrollProbeBox {
         m: UiMessage,
         conversationId: String,
         cardHit: HubChatView.InteractiveCardHit? = nil,
+        isCommandReply: Bool = false,
         onDelete: @escaping () -> Void,
         onOpenImages: @escaping ([ImageViewerPage], Int) -> Void,
         bubbleActive: Bool = false,
@@ -3140,13 +3161,14 @@ private final class ScrollProbeBox {
         self.m = m
         self.conversationId = conversationId
         self.cardHit = cardHit
+        self.isCommandReply = isCommandReply
         self.onDelete = onDelete
         self.onOpenImages = onOpenImages
         self.bubbleActive = bubbleActive
         self.onLinkBubbleActiveChange = onLinkBubbleActiveChange
-        // 打字只对「助手 final 文本行」成立：交互卡行/空正文/非 final 无积压可打。
+        // 打字只对「助手 final 文本行」成立：交互卡行/指令回复行/空正文/非 final 无积压可打。
         let eligible = m.role == "assistant" && m.state == "final"
-            && cardHit == nil && !m.content.isEmpty
+            && cardHit == nil && !isCommandReply && !m.content.isEmpty
         _carryStart = State(initialValue: eligible ? Self.finalTypingStart(m, conversationId) : nil)
     }
 
@@ -3233,9 +3255,11 @@ private final class ScrollProbeBox {
                                 Text("…")
                                     .foregroundStyle(Color.secondary)
                             }
-                        } else if m.state == "streaming" && runActive {
+                        } else if m.state == "streaming" && runActive && !isCommandReply {
                             // 流式行打字机逐字揭示（Chat/StreamingTypewriter.swift；runActive 门控：
                             // 僵尸流式行走下方 Markdown 静态渲染，2026-11-19 清账①）。
+                            // 指令回复让行（2026-11-30 用户口径「指令回复默认不走流式」）：即使
+                            // 网关真发了 delta 也整段直出（落 final 前走上方 Markdown/直出分支）。
                             // v1.4 查看器：流式期已成块的 ![...](url) 图块同样可点开查看（入口 b）。
                             // 2026-11-28：messageId/conversationId 进交接账本——首窗从 0 逐字、
                             // 重物化不重打、final 行续打剩余积压。
@@ -3267,6 +3291,12 @@ private final class ScrollProbeBox {
                                 onOpenImage: { urls, idx in openRemoteImages(urls, idx) },
                                 onCaughtUp: { carryStart = nil },
                             )
+                        } else if isCommandReply && m.role == "assistant" {
+                            // 指令回复直出（2026-11-30 用户口径「获取完整数据后解析或直接显示」）
+                            // ：纯文本保换行（Text 原样呈现 \n——Markdown 渲染会把单换行折叠成
+                            // 空格，/model 等逐行回显被压成一团）；不走路由/打字机，整段即时呈现。
+                            Text(m.content)
+                                .textSelection(.enabled)
                         } else {
                             // 助手内容走自研轻量 Markdown 渲染器（0.4.8 滑动性能专项资产，P4 接入 Hub 面）
                             // v1.4 查看器：Markdown 图片块点开查看（入口 b；页集 = 同消息全部 https 图块，可左右翻页）
@@ -3439,7 +3469,9 @@ private final class ScrollProbeBox {
         }
         if canResend {
             Button {
-                hub.send(m.content)
+                // 失败行重发 = 清旧失败行 + 新键重发（HubStore.resendFailed，2026-11-30 起
+                // 与失败徽标点按同通道——旧行留在时间线会与新发内容重复）
+                hub.resendFailed(m)
             } label: {
                 Label("重发", systemImage: "arrow.clockwise")
             }
@@ -3493,8 +3525,21 @@ private final class ScrollProbeBox {
                 Image(systemName: "clock").font(.caption2)
                 Text("发送中").font(.caption2)
             } else if ui == "failed" {
-                Image(systemName: "exclamationmark.triangle.fill").font(.caption2).foregroundStyle(ink.dangerText)
-                Text("发送失败").font(.caption2).foregroundStyle(ink.dangerText)
+                // 发送失败可点重发（2026-11-30 用户口径）：徽标本体即按钮——点击 = 清旧失败
+                // 行 + 新键重发（HubStore.resendFailed）；附 arrow.clockwise 提示可点语义。
+                // 触屏侧行菜单（长按脚注）重发项保留同通道双入口。
+                Button {
+                    hub.resendFailed(m)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "exclamationmark.triangle.fill").font(.caption2)
+                        Text("发送失败").font(.caption2)
+                        Image(systemName: "arrow.clockwise").font(.caption2.weight(.semibold))
+                    }
+                    .foregroundStyle(ink.dangerText)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("发送失败，点按重发")
             } else if ui == "delivered" {
                 // 已送达 = 唯一的 ✓ 形态：出现即代表排队已释放/网关已确认，不再有
                 // 「打勾后又排队」的二义序列（#3）。

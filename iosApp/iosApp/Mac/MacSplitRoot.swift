@@ -222,6 +222,12 @@ struct MacSplitRoot: View {
     /// 侧栏折叠（detailOnly）后随列消失、折叠态只剩菜单栏 ⌘N——挂 detail 列后折叠态常驻；
     /// 设置/会话/占位三态切换不重建该项。Catalyst 统一提升进窗口工具栏（与 HubChatView 的
     /// principal 标题、ellipsis 菜单同一条 toolbar），⌘N 同写 hub.showNewConversation。
+    ///
+    /// **会话分支挂 navigationTitle(windowTitle)（2026-11-30 用户反馈「会话详情页 title 还是
+    /// app name」）**：0.5.32 只绑了 sidebar 列 title——Catalyst 窗口 title 权威面在**当前
+    /// 焦点列**，会话打开时焦点在 detail 列而 HubChatView 无 navigationTitle → 回落 app 名。
+    /// 本分支直挂窗口名（选中会话显示名）后，窗口左上角=会话页 agent 名、设置页=「设置」
+    /// （HubSettingsView 内部自挂）、未选择=sidebar 列的 windowTitle（回落 app 名）。
     @ViewBuilder
     private var detailColumn: some View {
         NavigationStack {
@@ -230,6 +236,7 @@ struct MacSplitRoot: View {
             } else if let c = hub.selected {
                 HubChatView(conv: c)
                     .id(c.conversationId)
+                    .navigationTitle(windowTitle)
             } else {
                 ContentUnavailableView("未选择会话", systemImage: "bubble.left.and.bubble.right",
                                        description: Text(emptyStateHint))

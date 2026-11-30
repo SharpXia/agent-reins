@@ -506,6 +506,10 @@ class DefaultHubClient(
             db.hubQueries.mergeStuckOptimisticContent(conversationId)
             db.hubQueries.deleteStuckOptimisticBound(conversationId)
             db.hubQueries.deleteWireUserDuplicates(conversationId)
+            // 存量失败行开屏修复（2026-11-30 发送失败排序修复轮）：升级前落库的哨兵序失败
+            // 行（Long.MAX 恒排底部，沉到一切新消息之下）一并挪到时序位——幂等，已非哨兵
+            // 序的行不动；新失败行由 DefaultCommandClient 失败分支即时落位，此处只兜历史。
+            db.hubQueries.placeStuckFailedRows(conversationId, conversationId)
         }
         return db.hubQueries.selectMessages(conversationId).asFlow().mapToList(scope.coroutineContext).map { rows ->
             rows.map {

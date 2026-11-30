@@ -433,6 +433,26 @@ UPDATE hubMessages SET uiState = 'delivered' WHERE idempotencyKey = ? AND state 
 releaseQueuedRows:
 UPDATE hubMessages SET uiState = 'delivered' WHERE conversationId = ? AND uiState = 'queued';
 
+-- 失败行落时序位（2026-11-30 发送失败排序修复轮）：确定性拒绝（FAILED）时把乐观行从
+-- Long.MAX 哨兵序挪到当前真实序列末位（MAX(非哨兵 seq)+1）——哨兵序恒排底部，旧失败行
+-- 会沉到一切新消息之下（11-26 的失败行沉到 11-28 内容下）。失败行不计已读水位
+-- （maxRenderedSeq 排除 failed）不推未读，本 seq 纯显示序；与后续真实行极小概率同 seq
+--（失败后立即成功发送且 lastSeq 未推进）由 selectMessages 的 ts 次序 tiebreak 兜住。
+placeFailedRowSeq:
+UPDATE hubMessages SET seq =
+  (SELECT COALESCE(MAX(seq), 0) FROM hubMessages
+   WHERE conversationId = ? AND seq != 9223372036854775807) + 1
+WHERE idempotencyKey = ? AND seq = 9223372036854775807;
+
+-- 存量失败行开屏修复（同轮）：升级前已落库的哨兵序失败行（历史遗留，如 11-26 两行）在
+-- 开屏对账时一并挪到时序位——幂等（已非哨兵序的行不动），随占位修复对同事务执行。
+placeStuckFailedRows:
+UPDATE hubMessages SET seq =
+  (SELECT COALESCE(MAX(seq), 0) FROM hubMessages
+   WHERE conversationId = ? AND seq != 9223372036854775807) + 1
+WHERE conversationId = ? AND seq = 9223372036854775807
+  AND (uiState = 'failed' OR state = 'failed');
+
 -- 回显去重（v8，2026-11-06 真机修复）：回显不带幂等键时（bridge 契约缺口，Gateway 载荷不携带），
 -- 同会话已过 DELIVERED 的乐观行（seq=Long.MAX 占位序）已被本权威行取代，清除防双气泡并存；
 -- 仍在途 SENDING 行与失败行不动（失败行由 UI 重发面管，SENDING 行等自己的回显/ack 收敛）。
@@ -489,14 +509,17 @@ SELECT * FROM hubMessages
 WHERE conversationId = ?
   AND (role != 'assistant' OR (TRIM(content) != '' AND TRIM(content) != '无回复'))
   AND (role != '' OR content NOT LIKE '<!--%')
-ORDER BY seq;
+-- ts 次序 tiebreak（2026-11-30 失败行落时序位轮）：seq 平局（失败行落位 N+1 后紧接的
+-- 真实行也取 N+1）按 ts 稳定先后——乐观行 ts=epoch 毫秒串、服务端行 ts=RFC3339，字典序
+-- 恰使先发生者在前；seq 互异的常规行零影响。
+ORDER BY seq, ts;
 
 selectMessagesBefore:
 SELECT * FROM hubMessages
 WHERE conversationId = ? AND seq < ?
   AND (role != 'assistant' OR (TRIM(content) != '' AND TRIM(content) != '无回复'))
   AND (role != '' OR content NOT LIKE '<!--%')
-ORDER BY seq DESC LIMIT :limit;
+ORDER BY seq DESC, ts DESC LIMIT :limit;
 
 -- 本地未读重算（与 Hub 口径同式：当前化身内 seq > readUpTo 且 role=assistant 的 final 行；
 -- role="" 合成行不计）

@@ -318,4 +318,31 @@ class StreamingTypewriterPacingTest {
         ledger.observeMessages("", listOf(cand("anon")))
         assertNull(ledger.freshFinalStart("anon"))
     }
+
+    // ── ⑫ 指令回复跳过（2026-11-30 直出轮，用户口径「指令回复默认不走流式」）：
+    //    skipTyping=true 的实时新到行不登记 = 整段直出；skipTyping=false 行为不变 ──
+
+    @Test
+    fun ledgerSkipsTypingForCommandReplies() {
+        var now = 1_764_243_200_000L
+        val ledger = TypewriterHandoffLedger(now = { now })
+        fun tsAgo(ms: Long) = java.time.Instant.ofEpochMilli(now - ms).toString()
+        fun cand(
+            id: String,
+            role: String = "assistant",
+            state: String = "final",
+            ts: String? = tsAgo(3_000),
+            len: Int = 810,
+            skip: Boolean = false,
+        ) = TypewriterHandoffLedger.ArrivalCandidate(id, role, state, ts, len, skip)
+
+        ledger.observeMessages("c1", listOf(cand("h1")))
+        // 指令回复（前置用户行以 / 开头 → skipTyping=true）：不登记，行整段直出
+        ledger.observeMessages("c1", listOf(cand("h1"), cand("cmd-reply", skip = true)))
+        assertNull(ledger.freshFinalStart("cmd-reply"))
+        // 普通回复（skip=false）同帧照常登记
+        ledger.observeMessages("c1", listOf(cand("h1"), cand("cmd-reply", skip = true), cand("normal")))
+        assertEquals(0, ledger.freshFinalStart("normal"))
+        assertNull(ledger.freshFinalStart("cmd-reply"))
+    }
 }

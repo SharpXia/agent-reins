@@ -252,7 +252,7 @@ class DefaultCommandClient(
                 ),
             )
         }
-        return submit(key, onPersisted = {
+        return submit(key, conversationId = conversationId, onPersisted = {
             if (type == "message.send" && conversationId != null) {
                 runOriginRegistry?.markSubmission(conversationId, RunOriginRegistry.Kind.SEND)
             }
@@ -261,6 +261,7 @@ class DefaultCommandClient(
 
     private suspend fun submit(
         key: String,
+        conversationId: String? = null,
         onPersisted: (() -> Unit)? = null,
         call: suspend (String) -> CommandReceipt,
     ): CommandReceipt? = try {
@@ -273,6 +274,12 @@ class DefaultCommandClient(
         // 确定性拒绝：FAILED + 错误码（HUB-BIZ-001 同键不同内容——禁换键，条目作废待人工）
         db.hubQueries.updateCommandState("FAILED", e.payload.code, nowText(), key)
         db.hubQueries.setMessageUiStateByIdem("failed", key)
+        // 失败行落时序位（2026-11-30 发送失败排序修复轮）：乐观行 seq=Long.MAX 哨兵恒排
+        // 底部，失败行会沉到一切新消息之下（11-26 失败行沉到 11-28 内容下）；挪到当前真实
+        // 序列末位，与消息时间一致（重试路径 submit 无 conversationId，行已非哨兵序不动）。
+        if (conversationId != null) {
+            db.hubQueries.placeFailedRowSeq(conversationId, key)
+        }
         null
     } catch (e: CancellationException) {
         throw e

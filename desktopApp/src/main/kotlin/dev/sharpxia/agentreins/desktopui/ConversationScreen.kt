@@ -329,14 +329,26 @@ internal fun ConversationScreen(
     // 每帧先交打字机账本观测——已打开会话里首次出现的助手 final 行登记为实时新到，行视图
     // 据此从 0 逐字打出（OpenClaw 等网关回复整条落库无 delta，流式行从未浮现）。onEach 在
     // 收集方上下文（主线程）执行，账本仅主线程访问。
+    // 指令回复跳过（2026-11-30 用户口径「指令回复默认不走流式」）：前置用户行以 / 开头
+    // （斜杠命令）→ skipTyping=true 不登记 = 整段直出；映射同趟扫描（先算 skip 再翻标志）。
     val messages by client.observeMessages(conversationId)
         .onEach { list ->
+            var lastUserWasSlash = false
             TypewriterHandoff.ledger.observeMessages(
                 conversationId,
-                list.map { TypewriterHandoffLedger.ArrivalCandidate(it.messageId, it.role, it.state, it.ts, it.content.length) },
+                list.map { m ->
+                    val skip = m.role == "assistant" && lastUserWasSlash
+                    if (m.role == "user") lastUserWasSlash = m.content.trim().startsWith("/")
+                    TypewriterHandoffLedger.ArrivalCandidate(
+                        m.messageId, m.role, m.state, m.ts, m.content.length, skip,
+                    )
+                },
             )
         }
         .collectAsState(initial = emptyList())
+    // 指令回复行集合（2026-11-30 直出轮，纯函数 [commandReplyIdsOf] iOS 镜像）：渲染面
+    // 供 MessageRow → AssistantMessageRow 逐行 O(1) 查询（每帧一次扫描）。
+    val commandReplyIds = remember(messages) { commandReplyIdsOf(messages) }
     // wp-15：工作过程披露条数据面（hubToolEvents + hubRunStatus 两表合流快照）——此前零消费，
     // 会话打开即订阅；会话切换随 HubShell key(conversationId) 重挂换订阅。
     val workActivity by client.observeWorkActivity(conversationId)
@@ -1065,6 +1077,9 @@ internal fun ConversationScreen(
                         thinkingIndicator = thinkingIndicator,
                         runActive = isRunActive,
                         interactiveCommand = anchorCmd,
+                        // 指令回复直出（2026-11-30 用户口径）：行级标志供 AssistantMessageRow
+                        // 走纯文本分支 + 打字机门禁（集合见 commandReplyIds 注）。
+                        isCommandReply = m.messageId in commandReplyIds,
                         onModelSelect = { item ->
                             input = TextFieldValue("")
                             scope.launch { client.commands?.sendMessage(conversationId, "/model ${item.id}") }
@@ -1401,6 +1416,9 @@ private fun MessageRow(
     runActive: Boolean,
     /** 交互卡泛化（2026-11-08）：非 null = 本行是最新一次裸交互命令交换的回复行（model/带选项命令）。 */
     interactiveCommand: SlashCommand?,
+    /** 指令回复行（2026-11-30 直出轮）：AssistantMessageRow 纯文本直出 + 打字机门禁
+     *  （集合 = [commandReplyIdsOf]，ConversationScreen 每帧一次扫描）。 */
+    isCommandReply: Boolean,
     onModelSelect: (ModelOptionItem) -> Unit,
     onOptionSelect: (SlashCommand, String) -> Unit,
 ) {
@@ -1425,10 +1443,10 @@ private fun MessageRow(
                         if (isResendable(m)) {
                             add(
                                 ContextMenuItem("重发") {
-                                    // 用户显式重发 = 新意图新键（sendMessage 每次生成新幂等键，ADR-07）
-                                    scope.launch {
-                                        client.commands?.sendMessage(conversationId, m.content)
-                                    }
+                                    // 失败行重发（2026-11-30 用户口径「发送失败点击重发」）：
+                                    // 新意图新键（ADR-07）+ 先清本机失败行——旧行留在时间线会与
+                                    // 新发内容重复（与失败徽标点按同通道 [resendFailedMessage]）。
+                                    scope.launch { resendFailedMessage(client, conversationId, m) }
                                 },
                             )
                         }
@@ -1436,16 +1454,32 @@ private fun MessageRow(
                 },
             ) {
                 when {
-                    m.role == "user" -> UserMessageRow(m)
-                    else -> AssistantMessageRow(m, conversationId, thinkingNow, agentLabel, streamingPlayback, thinkingIndicator, runActive, interactiveCommand, onModelSelect, onOptionSelect)
+                    m.role == "user" -> UserMessageRow(m, client, conversationId, scope)
+                    else -> AssistantMessageRow(m, conversationId, thinkingNow, agentLabel, streamingPlayback, thinkingIndicator, runActive, interactiveCommand, isCommandReply, onModelSelect, onOptionSelect)
                 }
             }
         }
     }
 }
 
+/**
+ * 失败行重发（2026-11-30 发送失败排序修复轮；iOS HubStore.resendFailed 镜像）：新意图新键
+ * （sendMessage 每次生成新幂等键，ADR-07）——先清本机失败行（deleteLocalMessage）再按原
+ * 正文走常规发送链（新乐观行 + 新幂等键）。判据 = isResendable（失败的用户行且正文非空）。
+ */
+internal suspend fun resendFailedMessage(client: DefaultHubClient, conversationId: String, m: UiMessage) {
+    if (!isResendable(m)) return
+    client.deleteLocalMessage(conversationId, m.messageId)
+    client.commands?.sendMessage(conversationId, m.content)
+}
+
 @Composable
-private fun UserMessageRow(m: UiMessage) {
+private fun UserMessageRow(
+    m: UiMessage,
+    client: DefaultHubClient,
+    conversationId: String,
+    scope: kotlinx.coroutines.CoroutineScope,
+) {
     // DSK-1 散写收敛：墨水令牌单点读取（状态徽标/时间戳弱化灰）
     val ink = LocalDesktopInk.current
     Column(
@@ -1487,7 +1521,16 @@ private fun UserMessageRow(m: UiMessage) {
                 // → textTertiary、状态绿（原 0xFF2E9E44）→ successText。
                 "queued" -> TagChip("排队中", ink.warningText, Modifier.padding(start = 6.dp))
                 "sending" -> TagChip("发送中…", ink.textTertiary, Modifier.padding(start = 6.dp))
-                "failed" -> TagChip("发送失败", MaterialTheme.colorScheme.error, Modifier.padding(start = 6.dp))
+                // 发送失败可点重发（2026-11-30 用户口径）：徽标本体即按钮——点击 = 清旧失败
+                // 行 + 新键重发（resendFailedMessage）；↻ 提示可点语义。右键菜单重发项保留
+                // 同通道双入口（iOS 失败徽标点按同语义）。
+                "failed" -> TextButton(
+                    onClick = { scope.launch { resendFailedMessage(client, conversationId, m) } },
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                    modifier = Modifier.padding(start = 2.dp).heightIn(min = 20.dp),
+                ) {
+                    Text("⚠ 发送失败 ↻", fontSize = 11.sp, color = MaterialTheme.colorScheme.error)
+                }
                 "delivered" -> TagChip("已送达", ink.successText, Modifier.padding(start = 6.dp))
                 "read" -> TagChip("已读", ink.successText, Modifier.padding(start = 6.dp))
                 else -> Unit
@@ -1700,12 +1743,17 @@ internal class TypewriterHandoffLedger(
         val state: String,
         val ts: String?,
         val contentLength: Int,
+        /** 指令回复跳过打字（2026-11-30 用户口径「指令回复默认不走流式」，iOS ArrivalCandidate
+         *  .skipTyping 同参镜像）：前置用户行以 / 开头（斜杠命令）时置 true——映射侧计算
+         *  （ConversationScreen onEach 扫描前置用户行），本类不感知内容语义。 */
+        val skipTyping: Boolean = false,
     )
 
     /**
      * 消息流观测（消息流每帧到达时调用）：已打开会话里**首次出现**的助手 final 行登记为实时
      * 新到。首帧（打开会话的历史加载）只记已知不算新到；消息时间戳须在近 [freshWindowMs] 内
      * （翻页回灌的旧行不算）。判定落在数据入口而非行组合：组合可重入，入口首见唯一。
+     * skipTyping=true 的行不登记（指令回复整段直出）。
      */
     fun observeMessages(conversationId: String, list: List<ArrivalCandidate>) {
         if (conversationId.isEmpty()) return
@@ -1717,7 +1765,7 @@ internal class TypewriterHandoffLedger(
         val initial = observedInitialFrame
         for (c in list) {
             if (!knownMessageIds.add(c.messageId)) continue
-            if (initial && c.role == "assistant" && c.state == "final") noteFreshArrival(c)
+            if (initial && !c.skipTyping && c.role == "assistant" && c.state == "final") noteFreshArrival(c)
         }
         observedInitialFrame = true
     }
@@ -1783,6 +1831,9 @@ private fun AssistantMessageRow(
     /** 会话活跃 run 现值：僵尸流式行门控（2026-11-19 清账①）。 */
     runActive: Boolean,
     interactiveCommand: SlashCommand?,
+    /** 指令回复行（2026-11-30 直出轮）：纯文本直出（Text 保换行——Markdown 把单换行折叠成
+     *  空格，/model 等逐行回显被压成一团）+ 打字机门禁（即时输出逐字无意义）。 */
+    isCommandReply: Boolean,
     onModelSelect: (ModelOptionItem) -> Unit,
     onOptionSelect: (SlashCommand, String) -> Unit,
 ) {
@@ -1855,7 +1906,15 @@ private fun AssistantMessageRow(
                 // JsonCardView 随包层覆盖（拖选无害、卡内展开点击不受影响——知情注释）。
                 else -> SelectionContainer {
                     val bodyModifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                    if (presentation == StreamingRowPresentation.Progressive) {
+                    if (isCommandReply) {
+                        // 指令回复直出（2026-11-30 用户口径「获取完整数据后解析或直接显示」）：
+                        // 纯文本保换行整段即时呈现（不走 Markdown/打字机——逐字揭示会把操作框
+                        // 嗅探窗口打散且指令回显逐行输出被 Markdown 压成一团）。
+                        Text(
+                            m.content,
+                            modifier = bodyModifier,
+                        )
+                    } else if (presentation == StreamingRowPresentation.Progressive) {
                         StreamingTypewriterText(
                             content = m.content,
                             modifier = bodyModifier,

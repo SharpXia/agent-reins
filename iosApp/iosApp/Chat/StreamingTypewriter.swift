@@ -134,6 +134,11 @@ final class TypewriterHandoff {
         let state: String
         let ts: String?
         let contentCount: Int
+        /// 指令回复跳过打字（2026-11-30 用户口径「指令回复默认不走流式，获取完整数据后
+        /// 解析或直接显示，只有普通消息回复才走流式」）：前置用户行以 / 开头（斜杠命令）
+        /// 时置 true——映射侧计算（HubStore.noteTypewriterArrivals 扫描前置用户行），
+        /// noteFreshArrival 据此不登记 = 该行整段直出（JSON 操作框嗅探/纯文本换行完整呈现）。
+        let skipTyping: Bool
     }
 
     /// 该会话账本是否未见此行（= 首次出现的流式行）。
@@ -179,6 +184,7 @@ final class TypewriterHandoff {
     }
 
     private func noteFreshArrival(_ c: ArrivalCandidate) {
+        guard !c.skipTyping else { return } // 指令回复直出（用户口径 2026-11-30，字段注）
         guard !c.messageId.isEmpty, c.contentCount > 0, c.contentCount <= Self.freshFinalTypingLimit,
               let ts = c.ts,
               let date = Self.tsFormatter.date(from: ts) ?? Self.tsFormatterNoFraction.date(from: ts),

@@ -19,6 +19,27 @@ import dev.sharpxia.agentreins.hub.UiMessage
 internal fun isResendable(m: UiMessage): Boolean =
     m.role == "user" && (m.uiState == "failed" || m.state == "failed") && m.content.isNotEmpty()
 
+/**
+ * 指令回复行集合（2026-11-30 指令回复直出轮；iOS HubStore.commandReplyIds 同式镜像，单端
+ * 改判据必须双端同步）：序列中**前置用户行**（最近一条 role=user，列表按 seq 升序）正文
+ * trim 后以 "/" 开头（斜杠命令）时，其后（直到下一条用户行前）的 assistant 行都是指令回复
+ * ——渲染纯文本直出 + 不走打字机（用户口径：指令回复默认不走流式，获取完整数据后解析或
+ * 直接显示；只有普通消息回复才走流式输出）。交互卡行不受此影响（interactiveCommand 嗅探
+ * 分支在渲染序中先于直出分支，照常走卡）。
+ */
+internal fun commandReplyIdsOf(messages: List<UiMessage>): Set<String> {
+    val result = HashSet<String>()
+    var lastUserWasSlash = false
+    for (m in messages) {
+        if (m.role == "user") {
+            lastUserWasSlash = m.content.trim().startsWith("/")
+        } else if (m.role == "assistant" && lastUserWasSlash) {
+            result.add(m.messageId)
+        }
+    }
+    return result
+}
+
 /** 可复制行 = 非合成行（role≠""）且正文非空。 */
 internal fun isCopyable(m: UiMessage): Boolean = m.role.isNotEmpty() && m.content.isNotEmpty()
 

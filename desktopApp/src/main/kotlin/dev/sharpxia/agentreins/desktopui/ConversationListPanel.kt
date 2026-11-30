@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -402,21 +403,31 @@ private fun ConversationCard(
                 // 会话级换形象轮（v1.5.2）：有覆盖 = 造型/配色从覆盖档注入（seed 照传——眼形/
                 // 姿态/眨音仍由会话身份派生）；无覆盖/null = 现状派生零变化（override 传 null
                 // 即 seed 域）。
-                BotCharacter(
-                    seed = botSeedFor(conv.conversationId),
-                    state = botStateFor(
-                        hasActiveRun = conv.hasActiveRun,
-                        thinkingNow = false,
-                        awaitingApproval = awaitingApproval,
-                        lastMessageFailed = false,
-                        doneTransient = doneTransient,
-                    ),
-                    size = 36.dp,
-                    motionEnabled = motionEnabled,
-                    interactive = false,
-                    faceFactorsOverride = avatarOverride?.faceFactors,
-                    paletteIndexOverride = avatarOverride?.let { AvatarPalette.entries.indexOf(it.paletteId) },
-                )
+                // 未读数原点（2026-11-30 用户口径，iOS HubConversationRow 同改）：徽标自行尾
+                // 迁到头像右上角（IM 惯例位，offset 骑角外飘一半压圆肩），行尾不再占位。
+                Box {
+                    BotCharacter(
+                        seed = botSeedFor(conv.conversationId),
+                        state = botStateFor(
+                            hasActiveRun = conv.hasActiveRun,
+                            thinkingNow = false,
+                            awaitingApproval = awaitingApproval,
+                            lastMessageFailed = false,
+                            doneTransient = doneTransient,
+                        ),
+                        size = 36.dp,
+                        motionEnabled = motionEnabled,
+                        interactive = false,
+                        faceFactorsOverride = avatarOverride?.faceFactors,
+                        paletteIndexOverride = avatarOverride?.let { AvatarPalette.entries.indexOf(it.paletteId) },
+                    )
+                    if (conv.unread > 0) {
+                        UnreadBadge(
+                            conv.unread,
+                            modifier = Modifier.align(Alignment.TopEnd).offset(x = 9.dp, y = (-4).dp),
+                        )
+                    }
+                }
                 Spacer(Modifier.width(10.dp))
                 Text(
                     text = conv.label.ifBlank { "（未命名会话）" },
@@ -434,9 +445,7 @@ private fun ConversationCard(
                     TagChip("对账中", if (selected) ink.onSelectionMuted else ink.warningText) // 原 0xFFB26A00 警示橙
                     Spacer(Modifier.width(6.dp))
                 }
-                if (conv.unread > 0) {
-                    UnreadBadge(conv.unread)
-                }
+                // 未读徽标已迁头像右上角（2026-11-30 用户口径），行尾不再渲染。
             }
             // 多网关轮（§3.2）：标题下网关名 caption——多网关混排列表的归属歧义就此消除；
             // hub.gateways 按 gatewayId 查名，空名/未知回退 gatewayId 尾段（gatewayNameFor 口径）

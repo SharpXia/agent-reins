@@ -840,8 +840,12 @@ struct HubChatView: View {
     /// 再次裸发同名命令时卡面迁移到新交换，旧回复恢复文本渲染（同时只活一张卡）。
     private var interactiveCard: InteractiveCardHit? {
         let msgs = hub.messages
+        // 失败行不武装卡（2026-11-30 装机反馈加固）：失败的裸命令永远没有回复——历史上
+        // 哨兵序置底的失败行恰会成为 lastBare（其后无回复 → 整段不出卡，17:53 /model 交换
+        // 被劫持实锤）。忽略失败行 = 卡期待只挂在真实送达的命令上。
         guard let lastBareIdx = msgs.lastIndex(where: {
             guard $0.role == "user" else { return false }
+            guard $0.uiState != "failed", $0.state != "failed" else { return false }
             let t = $0.content.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             guard t.hasPrefix("/") else { return false }
             return interactiveSpec(forBareName: String(t.dropFirst())) != nil
@@ -1574,6 +1578,9 @@ struct HubChatView: View {
                             slashCatalog: slashCommands,
                             onSend: { sendDraft() },
                             onSendHighlighted: { sendSlashHighlighted() },
+                            onPasteImage: { data in
+                                hub.addImageBytes(conversationId: conv.conversationId, data: data)
+                            },
                             onMoveHighlight: { slashMoveSelection($0) },
                             onTabComplete: { slashHandleTab() },
                         )
@@ -2480,6 +2487,9 @@ private struct ComposerTextView: UIViewRepresentable {
     let onSend: () -> Void
     /// ④ 面板可见 Enter = 发送高亮完整斜杠命令（selectSlashCommand 同通道）。
     let onSendHighlighted: () -> Void
+    /// 剪贴板图片入附件槽（2026-11-30 剪贴板图片轮）：`paste:` override 上抛的图片字节
+    /// → hub.addImageBytes（与拖图/选图同链，压缩+上传在槽任务内）。
+    let onPasteImage: (Data) -> Void
     /// ↑↓ 移动高亮（±1，环绕）。
     let onMoveHighlight: (Int) -> Void
     /// 返回 true = 已消费（高亮命令已预填）。
@@ -2556,6 +2566,9 @@ private struct ComposerTextView: UIViewRepresentable {
                 _ = ComposerKeyRouter.routeArrowTab(
                     .down, onMoveHighlight: onMoveHighlight, onTabComplete: onTabComplete
                 )
+                return true
+            case let .pasteWithImage(data):
+                onPasteImage(data) // 剪贴板图片入附件槽（同拖图链，见 ComposerTextView.paste 注）
                 return true
             }
         }
@@ -2650,6 +2663,10 @@ final class ComposerTextViewBase: UITextView {
         case tab
         case upArrow
         case downArrow
+        /// 剪贴板图片粘贴（2026-11-30 剪贴板图片轮）：`paste:` 编辑动作 override 在剪贴板
+        /// 含图片时逐张上抛（图片字节已就绪）——HubChatView 处理入附件槽（addImageBytes
+        /// 同拖图链）；纯文本粘贴不经此（super.paste 默认行为，IME/选区替换语义全保留）。
+        case pasteWithImage(Data)
     }
 
     /// 分流闭包（representable 每帧重封渲染期快照；返回 true = 已消费）。
@@ -2742,6 +2759,31 @@ final class ComposerTextViewBase: UITextView {
         guard let from = position(from: beginningOfDocument, offset: deleteFrom),
               let range = textRange(from: from, to: sel.start) else { return }
         replace(range, withText: "")
+    }
+
+    /// 剪贴板粘贴 override（2026-11-30 剪贴板图片轮；⌘V 与编辑菜单「粘贴」同走 `paste:`
+    /// 编辑动作——Catalyst 的 onPasteCommand 不可用，responders 链动作是权威通道）：
+    /// 剪贴板**含图片**时整段接管——图片逐张上抛 routeKey(.paste) 入附件槽（addImageBytes
+    /// 与拖图/选图同链，压缩+上传在槽任务内），**不调 super.paste**（默认行为会把图片以
+    /// attributed attachment 形式插进文本，产生不可发送的内嵌图）；同贴文本在光标处直插
+    ///（配合文本发送）。纯文本/URL 粘贴不含图 → super.paste 原生行为零变化（选区替换/
+    /// IME 语义全保留）。
+    override func paste(_ sender: Any?) {
+        let pb = UIPasteboard.general
+        let images = pb.images ?? []
+        if images.isEmpty {
+            super.paste(sender)
+            return
+        }
+        for image in images {
+            // PNG 保格式无损；非 PNG（截图/相册 JPEG）转 jpeg 0.92——与拖图链同一交付面
+            //（addImageBytes 收 Data，压缩/上传在槽任务内）。
+            let data = image.pngData() ?? image.jpegData(compressionQuality: 0.92)
+            if let data { routeKey?(.pasteWithImage(data)) }
+        }
+        if let s = pb.string, !s.isEmpty {
+            super.insertText(s)
+        }
     }
 
     /// 光标按行移动（dy=-1 上一行/+1 下一行，保留目标列=min(当前列, 目标行长)；首行 ↑/
@@ -3249,8 +3291,19 @@ private final class ScrollProbeBox {
                             if !m.content.isEmpty {
                                 // 需求2（2026-11-23 批次一）：用户气泡正文可选中——长按出系统
                                 // 选择游标局部复制（触屏侧行菜单已迁行脚注，无长按手势竞争）。
+                                // Catalyst 选择通道（2026-11-30）：SwiftUI textSelection 在
+                                // 本构建对消息行不启用（探针实锤），正文换 UITextView 通道。
+                                #if targetEnvironment(macCatalyst)
+                                if let attr = SelectableBodyText.assembled(m.content) {
+                                    SelectableBodyText(attr: attr)
+                                } else {
+                                    Text(m.content)
+                                        .textSelection(.enabled)
+                                }
+                                #else
                                 Text(m.content)
                                     .textSelection(.enabled)
+                                #endif
                             } else if m.attachments.isEmpty {
                                 Text("…")
                                     .foregroundStyle(Color.secondary)
@@ -3295,15 +3348,38 @@ private final class ScrollProbeBox {
                             // 指令回复直出（2026-11-30 用户口径「获取完整数据后解析或直接显示」）
                             // ：纯文本保换行（Text 原样呈现 \n——Markdown 渲染会把单换行折叠成
                             // 空格，/model 等逐行回显被压成一团）；不走路由/打字机，整段即时呈现。
+                            // Catalyst 选择通道同正文（见 SelectableBodyText 注）。
+                            #if targetEnvironment(macCatalyst)
+                            if let attr = SelectableBodyText.assembled(m.content) {
+                                SelectableBodyText(attr: attr)
+                            } else {
+                                Text(m.content)
+                                    .textSelection(.enabled)
+                            }
+                            #else
                             Text(m.content)
                                 .textSelection(.enabled)
+                            #endif
                         } else {
                             // 助手内容走自研轻量 Markdown 渲染器（0.4.8 滑动性能专项资产，P4 接入 Hub 面）
                             // v1.4 查看器：Markdown 图片块点开查看（入口 b；页集 = 同消息全部 https 图块，可左右翻页）
+                            // Catalyst 选择通道（2026-11-30）：纯文本/列表/代码块正文走 UITextView
+                            // 可选通道；含表格/图片/details 富块回落 SwiftUI 渲染（富块选择留后续轮）。
+                            #if targetEnvironment(macCatalyst)
+                            if let attr = SelectableBodyText.assembled(m.content) {
+                                SelectableBodyText(attr: attr)
+                            } else {
+                                MarkdownView(
+                                    content: m.content,
+                                    onOpenImage: { urls, idx in openRemoteImages(urls, idx) },
+                                )
+                            }
+                            #else
                             MarkdownView(
                                 content: m.content,
                                 onOpenImage: { urls, idx in openRemoteImages(urls, idx) },
                             )
+                            #endif
                         }
                     }
                     .padding(.horizontal, 12).padding(.vertical, 8)
@@ -3549,6 +3625,134 @@ private final class ScrollProbeBox {
         .foregroundStyle(.secondary)
     }
 }
+
+// MARK: - Catalyst 正文选择通道（2026-11-30 文本选中修复轮）
+
+#if targetEnvironment(macCatalyst)
+/// 消息正文 UIKit 选择通道：SwiftUI `textSelection` 在本 Catalyst 构建对消息行整体不启用
+/// （探针四处实锤：拖选无高亮/双击无选词/右键无系统文本菜单/用户气泡同）——正文换
+/// UITextView（非编辑、可选择）承载：拖选/双击选词/右键系统编辑菜单/⌘C 全部原生可用，
+/// 与滚动视图手势共存（UITextView 正确 claim 文本区拖动）。
+///
+/// 内容保真：**不能**用 `NSAttributedString(markdown:)`（CLI 实测连换行与列表标记都吞掉）
+/// ——走既有 LiteMarkdown 块产物组装：text/list/quote/code/rule 块拼 NSAttributedString
+/// （列表 marker/深度缩进在组装时还原），`inlinePresentationIntent` 手工映射 font traits
+/// （UIKit 不认 SwiftUI/Foundation 的 intent key，粗/斜/行内码须显式 UIFont）；**table/
+/// image/details 富块返回 nil 回落 SwiftUI 渲染路径**（这些块的选择留后续轮）。组装按
+/// content 串 NSCache 缓存（body 每帧求值，parse 既有缓存 + 组装单点缓存双保险）。
+struct SelectableBodyText: UIViewRepresentable {
+    let attr: NSAttributedString
+    @Environment(\.inkColors) private var ink
+
+    private static let cache = NSCache<NSString, NSAttributedString>()
+
+    /// 块产物 → 可选择 NSAttributedString；nil = 含富块（table/image/details），调用侧
+    /// 回落 SwiftUI 渲染。
+    static func assembled(_ content: String) -> NSAttributedString? {
+        if let hit = cache.object(forKey: content as NSString) { return hit }
+        let blocks = LiteMarkdownCache.blocks(content)
+        let out = NSMutableAttributedString()
+        let base = UIFont.systemFont(ofSize: 15)
+        let para = NSMutableParagraphStyle()
+        para.lineSpacing = 4
+        let baseAttrs: [NSAttributedString.Key: Any] = [
+            .font: base, .paragraphStyle: para,
+            .foregroundColor: UIColor.label,
+        ]
+        for block in blocks {
+            if out.length > 0 { out.append(NSAttributedString(string: "\n", attributes: baseAttrs)) }
+            switch block.kind {
+            case let .text(s):
+                out.append(build(s, baseAttrs: baseAttrs))
+            case let .list(items):
+                let itemsOut = NSMutableAttributedString()
+                for item in items {
+                    if itemsOut.length > 0 { itemsOut.append(NSAttributedString(string: "\n", attributes: baseAttrs)) }
+                    let indent = String(repeating: "  ", count: max(0, item.depth - 1))
+                    itemsOut.append(NSAttributedString(string: indent + item.marker + "  ", attributes: baseAttrs))
+                    itemsOut.append(build(item.text, baseAttrs: baseAttrs))
+                }
+                out.append(itemsOut)
+            case let .quote(s):
+                out.append(build(s, baseAttrs: baseAttrs))
+            case let .code(code, _):
+                var mono = baseAttrs
+                mono[.font] = UIFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+                mono[.backgroundColor] = UIColor.tertiarySystemFill
+                out.append(NSAttributedString(string: code, attributes: mono))
+            case .rule:
+                out.append(NSAttributedString(string: "———", attributes: baseAttrs))
+            case .table, .image, .details:
+                return nil // 富块回落 SwiftUI 路径（选择留后续轮）
+            }
+        }
+        guard out.length > 0 else { return nil }
+        cache.setObject(out, forKey: content as NSString)
+        return out
+    }
+
+    /// inlinePresentationIntent → 显式 font（UIKit 不认 intent key：粗/斜/行内码手工映射）。
+    private static func build(_ s: AttributedString, baseAttrs: [NSAttributedString.Key: Any]) -> NSAttributedString {
+        let out = NSMutableAttributedString(s)
+        let base = UIFont.systemFont(ofSize: 15)
+        out.enumerateAttribute(
+            NSAttributedString.Key("NSInlinePresentationIntent"),
+            in: NSRange(location: 0, length: out.length),
+            options: [],
+            using: { value, range, _ in
+                guard let intent = value as? InlinePresentationIntent else { return }
+                var traits: UIFontDescriptor.SymbolicTraits = []
+                if intent.contains(.stronglyEmphasized) { traits.insert(.traitBold) }
+                if intent.contains(.emphasized) { traits.insert(.traitItalic) }
+                if intent.contains(.code) {
+                    out.addAttribute(.font, value: UIFont.monospacedSystemFont(ofSize: 13, weight: .regular), range: range)
+                    out.addAttribute(.backgroundColor, value: UIColor.tertiarySystemFill, range: range)
+                } else if !traits.isEmpty {
+                    let descriptor = base.fontDescriptor.withSymbolicTraits(traits) ?? base.fontDescriptor
+                    out.addAttribute(.font, value: UIFont(descriptor: descriptor, size: 15), range: range)
+                }
+            },
+        )
+        // 无 font run 补基础字体（转换不保 SwiftUI scope 字体，正文色由视图层 linkText/
+        // tint 与默认 label 色承担——暗色自适应走 UIColor.label 动态色）。
+        out.enumerateAttribute(
+            .font,
+            in: NSRange(location: 0, length: out.length),
+            options: [],
+            using: { value, range, _ in
+                if value == nil { out.addAttribute(.font, value: base, range: range) }
+            },
+        )
+        return out
+    }
+
+    func makeUIView(context: Context) -> UITextView {
+        let v = UITextView()
+        v.isEditable = false
+        v.isSelectable = true
+        v.isScrollEnabled = false
+        v.backgroundColor = .clear
+        v.textContainerInset = .zero
+        v.textContainer.lineFragmentPadding = 0
+        return v
+    }
+
+    func updateUIView(_ v: UITextView, context: Context) {
+        v.attributedText = attr
+        // 链接色钉 accent（对齐 SwiftUI 路径 .tint 收口；下划线保可点辨识）。
+        v.linkTextAttributes = [
+            .foregroundColor: UIColor(ink.accent),
+            .underlineStyle: NSUnderlineStyle.single.rawValue,
+        ]
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
+        guard let w = proposal.width, w.isFinite, w > 0 else { return nil }
+        let size = uiView.sizeThatFits(CGSize(width: w, height: .greatestFiniteMagnitude))
+        return CGSize(width: w, height: max(size.height, 1))
+    }
+}
+#endif
 
 /// 需求3（2026-11-23 批次一）：链接动作气泡——消息内链接点击经 openURL 环境拦截（不再直开
 /// 浏览器），就地出小胶囊卡：URL 单行 middle 截断预览 +「打开」「复制」两动作。呈现跟随

@@ -252,6 +252,62 @@ private fun MarkdownBlockView(block: MdBlock, onLinkTap: (String, String) -> Uni
         }
         is MdBlock.Image -> MarkdownImageBlock(block)
         is MdBlock.Table -> MarkdownTable(block, ink.surfaceTertiary, ink.accent, onLinkTap)
+        is MdBlock.Details -> MarkdownDetailsBlock(block, onLinkTap)
+    }
+}
+
+/**
+ * `<details>` 折叠块渲染（2026-11-30 HTML+markdown 混合解析轮，iOS LiteDetailsView 同形
+ * 镜像）：summary 行 = 折叠箭头 + markdown 内联文本（点按展开/收起，默认折叠——details
+ * 语义）；体 = 递归解析产物复用 [MarkdownBlockView]（markdown 全管线照常）。缩进 + 淡底
+ * 区分折叠域。
+ */
+@Composable
+private fun MarkdownDetailsBlock(block: MdBlock.Details, onLinkTap: (String, String) -> Unit) {
+    val ink = LocalDesktopInk.current
+    var expanded by remember { mutableStateOf(false) }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(ink.surfaceTertiary.copy(alpha = 0.5f))
+            .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { expanded = !expanded },
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = if (expanded) "▼" else "▶",
+                fontSize = 10.sp,
+                color = ink.textTertiary,
+            )
+            Text(
+                text = remember(block.summary) {
+                    markdownBlocksOrFallback(block.summary, cursor = false)
+                        ?.firstOrNull()
+                        ?.let { first ->
+                            (first as? MdBlock.Paragraph)?.lines
+                                ?.firstOrNull()
+                                ?.toAnnotatedString(ink.surfaceTertiary, ink.accent, onLinkTap, false)
+                        }
+                        ?: AnnotatedString(block.summary)
+                },
+                modifier = Modifier.weight(1f),
+            )
+        }
+        if (expanded && block.blocks.isNotEmpty()) {
+            Column(
+                modifier = Modifier.padding(start = 18.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                block.blocks.forEach { MarkdownBlockView(it, onLinkTap) }
+            }
+        }
     }
 }
 

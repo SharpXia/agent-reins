@@ -282,6 +282,8 @@ class MarkdownParserTest {
                     // 表格按 GFM 形态重建（同上：本用例输入均不成表，此分支只为穷尽）
                     is MdBlock.Table -> (listOf(b.header) + b.rows)
                         .joinToString("\n") { row -> row.joinToString("|") { spansText(it) } }
+                    // details 块按壳形态重建（同上：逐字等价用例输入均无 HTML，此分支只为穷尽）
+                    is MdBlock.Details -> "<details><summary>${b.summary}</summary>${b.blocks.joinToString("") { inner -> inner.toString() }}</details>"
                 }
             }
         // 无配对语素 → 逐字往返等价
@@ -336,5 +338,64 @@ class MarkdownParserTest {
         assertEquals("正在回复" + MD_CURSOR, fallbackPlainText("正在回复", cursor = true))
         // 终态行不加光标，逐字一致
         assertEquals("回复完成", fallbackPlainText("回复完成", cursor = false))
+    }
+
+    // ── HTML+markdown 混合解析（2026-11-30，iOS LiteMarkdownParser 同轮镜像） ──
+
+    @Test
+    fun detailsBlockExtractsSummaryAndRecursiveBody() {
+        val src = "<details>\n<summary>\uD83D\uDD0D 需要深入了解? </summary>\n- **查看完整模型清单**： `ollama list` / Ollama 网关 API\n- **切换云端推理**: `/model cpa/gemini-3.8-flash-high` → 触发 fallback\n</details>"
+        val blocks = markdownBlocksOrFallback(src, cursor = false)
+        assertEquals(1, blocks?.size, "details 整块抽折叠，独占产物")
+        val details = blocks?.first() as? MdBlock.Details
+        assertTrue(details != null, "产物为 Details 块")
+        assertTrue(details.summary.contains("需要深入了解"), "summary 取 <summary> 内文")
+        assertTrue(details.blocks.isNotEmpty(), "体内容递归解析非空")
+        val list = details.blocks.filterIsInstance<MdBlock.ListBlock>().firstOrNull()
+        assertTrue(list != null, "体内容 - 行成列表块")
+        assertTrue(list.items.any { it.spans.any { s -> s is MdSpan.Bold } }, "粗体 span 解析")
+    }
+
+    @Test
+    fun htmlInlineTagsConvertToMarkdownSpans() {
+        val blocks = markdownBlocksOrFallback("<b>粗体</b> 与 <i>斜体</i> 以及 <a href=\"https://a.b\">链接</a><br>第二行", cursor = false)
+        val paras = blocks?.filterIsInstance<MdBlock.Paragraph>().orEmpty()
+        assertTrue(paras.isNotEmpty(), "转换后成段落")
+        val flat = paras.flatMap { it.lines.flatten() }
+        assertTrue(flat.any { it is MdSpan.Bold && it.text == "粗体" }, "<b> → ** span")
+        assertTrue(flat.any { it is MdSpan.Italic && it.text == "斜体" }, "<i> → * span")
+        // 桌面链接 span 由渲染层 linkifySpans 切分产出（解析器只平铺 Text），断言链接
+        // 记号进入平铺文本（[链接](https://a.b) 形态），URL 完整保留可被 linkify 切出
+        assertTrue(flat.any { it is MdSpan.Text && it.text.contains("[链接](https://a.b)") }, "<a href> → markdown 链接记号")
+        // <br> → 换行语义（行分隔或行内 \n——桌面 Paragraph 渲染 toParagraphString 对
+        // 行内换行等效呈现，断言渲染串而非结构）
+        val rendered = paras.joinToString("\n") { p -> p.lines.joinToString("\n") { l -> l.filterIsInstance<MdSpan.Text>().joinToString("") { it.text } } }
+        assertTrue(rendered.lines().count() >= 2, "<br> → 换行语义（渲染串 ≥2 行）")
+    }
+
+    @Test
+    fun scriptBlockDroppedAndResidualTagsStripped() {
+        val blocks = markdownBlocksOrFallback("正文甲\n<script>alert(1)</script>\n正文乙 <span class=x>内文</span>", cursor = false)
+        val paras = blocks?.filterIsInstance<MdBlock.Paragraph>().orEmpty()
+        assertTrue(paras.isNotEmpty())
+        val text = paras.flatMap { it.lines.flatten() }.filterIsInstance<MdSpan.Text>().joinToString("") { it.text }
+        assertFalse(text.contains("alert"), "script 整块丢弃")
+        assertFalse(text.contains("<span"), "残余标签壳剥离")
+        assertTrue(text.contains("内文"), "标签内文保留")
+    }
+
+    @Test
+    fun unclosedDetailsStaysLiteralDuringStreaming() {
+        // 半流纪律：未闭合 <details> 按普通文本行（不折叠），闭合终态才收敛
+        val blocks = markdownBlocksOrFallback("<details>\n<summary>半截", cursor = false)
+        assertTrue(blocks?.none { it is MdBlock.Details } == true, "未闭合不出 Details 块")
+    }
+
+    @Test
+    fun fenceIsolationKeepsHtmlLiteralInsideCode() {
+        val blocks = markdownBlocksOrFallback("```\n<b>not html</b>\n```", cursor = false)
+        val code = blocks?.filterIsInstance<MdBlock.CodeBlock>()?.firstOrNull()
+        assertTrue(code != null)
+        assertTrue(code.code.contains("<b>not html</b>"), "围栏内 HTML 字面量原样（预处理不吃）")
     }
 }

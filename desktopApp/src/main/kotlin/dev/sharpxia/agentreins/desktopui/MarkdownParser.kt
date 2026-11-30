@@ -45,6 +45,14 @@ internal sealed interface MdBlock {
         val rows: List<List<List<MdSpan>>>,
         val aligns: List<MdTableAlign>,
     ) : MdBlock
+
+    /**
+     * HTML `<details>` 折叠块（2026-11-30 HTML+markdown 混合解析轮，iOS LiteBlock.details
+     * 同形镜像）：[summary] 为 summary 行原文（渲染层按 markdown 内联解析），[blocks] =
+     * 体内容递归解析产物（markdown 全管线复用）。渲染 = 可折叠卡（默认折叠，点 summary
+     * 展开）。未闭合（流式半截）不 blocks、按普通文本行走。
+     */
+    data class Details(val summary: String, val blocks: List<MdBlock>) : MdBlock
 }
 
 /** 表格列对齐三态 + 无标注（GFM 分隔行 `:---` / `:---:` / `---:` / `---`）。 */
@@ -101,6 +109,79 @@ private val MD_TABLE_DELIM_ROW = Regex("""^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|
 /** 分隔行单格形态（列级校验用）。 */
 private val MD_TABLE_DELIM_CELL = Regex("""^\s*:?-+:?\s*$""")
 
+// ── HTML 兼容（2026-11-30 HTML+markdown 混合解析轮，iOS LiteMarkdownParser.htmlTransform 同表镜像）──
+
+/** `<a href="url">text</a>` → `[text](url)`（行内多锚点全量替换）。 */
+private val MD_ANCHOR_TAG =
+    Regex("""<a\s+href="([^"]*)"[^>]*>(.*?)</a>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+
+/** `<br>` 三形态（含自闭与斜杠错位形态）→ 换行。 */
+private val MD_BR_TAG = Regex("""<br\s*/?\s*>""", RegexOption.IGNORE_CASE)
+
+/** 残余标签剥离（锚/br/内联标签处理后的 `<div>/<p>/<span>…` 等壳）。 */
+private val MD_RESIDUAL_TAG =
+    Regex("""</?[a-zA-Z][a-zA-Z0-9]*(\s[^>]*)?/?>""", RegexOption.IGNORE_CASE)
+
+/**
+ * 行级/块级 HTML 预处理：锚→markdown 链接、`<br>`→换行、常用内联标签转 markdown 记号
+ * （b/strong→**、i/em→*、del/s→~~、code→`）、残余标签剥离、常见实体解码。仅对含 `<`/`&`
+ * 的文本生效（无门槛会吃字面 `a < b`）；未配对杂散记号按字面渲染（markdown 语义）可接受。
+ */
+internal fun htmlCompatTransform(raw: String): String {
+    if (!raw.contains('<') && !raw.contains('&')) return raw
+    var s = MD_ANCHOR_TAG.replace(raw) { m -> "[${m.groupValues[2]}](${m.groupValues[1]})" }
+    s = MD_BR_TAG.replace(s, "\n")
+    for (pair in listOf(
+        "b" to "**", "strong" to "**",
+        "i" to "*", "em" to "*",
+        "del" to "~~", "s" to "~~",
+        "code" to "`",
+    )) {
+        s = s.replace(Regex("<${pair.first}>", RegexOption.IGNORE_CASE), pair.second)
+        s = s.replace(Regex("</${pair.first}>", RegexOption.IGNORE_CASE), pair.second)
+    }
+    if (MD_RESIDUAL_TAG.containsMatchIn(s)) s = MD_RESIDUAL_TAG.replace(s, "")
+    for (ent in listOf(
+        "&amp;" to "&", "&lt;" to "<", "&gt;" to ">",
+        "&quot;" to "\"", "&#39;" to "'", "&nbsp;" to " ",
+    )) {
+        s = s.replace(ent.first, ent.second, ignoreCase = true)
+    }
+    return s
+}
+
+/** `<details>` 块 summary 原文（`<summary>…</summary>` 内；缺席/未闭合回落「详情」）。 */
+internal fun detailsSummaryOf(raw: String): String {
+    val lower = raw.lowercase()
+    val open = lower.indexOf("<summary>")
+    val close = lower.indexOf("</summary>")
+    return if (open >= 0 && close > open) {
+        raw.substring(open + "<summary>".length, close).trim().ifEmpty { "详情" }
+    } else {
+        htmlCompatTransform(raw)
+            .substringAfter("<details>", "")
+            .replace("</details>", "", ignoreCase = true)
+            .replace("</summary>", "", ignoreCase = true)
+            .trim()
+            .ifEmpty { "详情" }
+    }
+}
+
+/** `<details>` 块体内容（`</summary>` 之后、`</details>` 之前原文；调用侧递归解析时再做 HTML 预处理）。 */
+internal fun detailsBodyOf(raw: String): String {
+    val lower = raw.lowercase()
+    val sClose = lower.indexOf("</summary>")
+    val dClose = lower.indexOf("</details>")
+    return if (sClose >= 0 && dClose > sClose) {
+        raw.substring(sClose + "</summary>".length, dClose).trim()
+    } else {
+        htmlCompatTransform(raw)
+            .substringAfter("<details>", "")
+            .replace("</details>", "", ignoreCase = true)
+            .trim()
+    }
+}
+
 /**
  * 是否含 Markdown 语素（wp-6 回退闸门）：false → 调用方直接走纯文本路径，不进解析器。
  * 判定刻意宽松（单个 `*`/`` ` ``/`_` 即命中）——宽松只会多走一次解析，解析结果对纯文本
@@ -108,6 +189,13 @@ private val MD_TABLE_DELIM_CELL = Regex("""^\s*:?-+:?\s*$""")
  */
 internal fun looksLikeMarkdown(text: String): Boolean {
     if (text.contains('*') || text.contains('`') || text.contains('_')) return true
+    // HTML 语素（2026-11-30 HTML+markdown 混合解析轮）：details 折叠/br/常规标签壳在场的
+    // 消息必须进解析管线（HTML 预处理 + 折叠块），不得落纯文本回退
+    if (text.contains("<details", ignoreCase = true) || MD_BR_TAG.containsMatchIn(text) ||
+        MD_RESIDUAL_TAG.containsMatchIn(text)
+    ) {
+        return true
+    }
     val lines = text.split('\n')
     // 表格语素（2026-11-23 批次二轮）：任一行含 | 且次行为分隔行形态（列数一致性等细则由
     // 解析器把关，闸门刻意宽松——多走一次解析，非表序列解析产物逐字等价）
@@ -198,12 +286,53 @@ internal fun parseMarkdownBlocks(text: String, cursor: Boolean = false): List<Md
             }
             line.isBlank() -> { flushParagraph(); flushList(); i++ }
             else -> {
-                val heading = MD_HEADING.matchEntire(line.trimStart())
-                val item = MD_LIST_ITEM.matchEntire(line)
-                val image = MD_IMAGE_LINE.matchEntire(line.trim())
+                // HTML 兼容（2026-11-30，iOS 同轮镜像）：script/style 整块丢弃；`<details>`
+                // 整块抽折叠（体内容递归解析=markdown 全管线复用；未闭合=流式半截按普通
+                // 文本行走）；普通行先过 HTML 预处理再进 markdown 判定（锚/br/内联标签/
+                // 实体转换后 heading/table/list 才匹配得上）。围栏分支在上方，围栏内原样。
+                val lowerTrim = trimmed.lowercase()
+                if (lowerTrim.startsWith("<script") || lowerTrim.startsWith("<style")) {
+                    flushParagraph(); flushList()
+                    val closer = if (lowerTrim.startsWith("<script")) "</script>" else "</style>"
+                    // 同行闭合形态（<script>…</script> 单行）：只丢本行，不得吞掉后续行
+                    if (lowerTrim.contains(closer)) {
+                        i++
+                        continue
+                    }
+                    i++
+                    while (i < lines.size && !lines[i].lowercase().contains(closer)) i++
+                    i++
+                    continue
+                }
+                if (lowerTrim.startsWith("<details")) {
+                    var j = i
+                    var found = false
+                    val chunk = StringBuilder()
+                    while (j < lines.size) {
+                        chunk.append(lines[j]).append('\n')
+                        if (lines[j].lowercase().contains("</details>")) { found = true; break }
+                        j++
+                    }
+                    if (found) {
+                        flushParagraph(); flushList()
+                        val raw = chunk.toString().trimEnd('\n')
+                        blocks += MdBlock.Details(
+                            summary = detailsSummaryOf(raw),
+                            blocks = runCatching {
+                                parseMarkdownBlocks(htmlCompatTransform(detailsBodyOf(raw)))
+                            }.getOrDefault(emptyList()),
+                        )
+                        i = j + 1
+                        continue
+                    }
+                }
+                val htmlLine = htmlCompatTransform(line)
+                val heading = MD_HEADING.matchEntire(htmlLine.trimStart())
+                val item = MD_LIST_ITEM.matchEntire(htmlLine)
+                val image = MD_IMAGE_LINE.matchEntire(htmlLine.trim())
                 // 表格（2026-11-23 批次二轮）：表头含 | 且次行为分隔行才尝试成表（列数一致
                 // 才成表、块级打断等细则在 parseTableBlock 内把关）；不成立落回段落字面量
-                val table = if (line.contains('|')) parseTableBlock(lines, i) else null
+                val table = if (htmlLine.contains('|')) parseTableBlock(lines, i) else null
                 when {
                     heading != null -> {
                         flushParagraph(); flushList()
@@ -241,7 +370,7 @@ internal fun parseMarkdownBlocks(text: String, cursor: Boolean = false): List<Md
                     }
                     else -> {
                         flushList()
-                        paragraphLines += parseInlineSpans(line.trimEnd())
+                        paragraphLines += parseInlineSpans(htmlLine.trimEnd())
                         i++
                     }
                 }
@@ -269,6 +398,9 @@ internal fun parseMarkdownBlocks(text: String, cursor: Boolean = false): List<Md
                 // 图片块不承载光标：图片语素是完整行（半流期尾随 ▌ 使其不成块、按段落字面量
                 // + 光标呈现，终态才收敛为 Image——与 JSON 卡「半流行不出卡」同向，无闪变）
                 is MdBlock.Image -> last
+                // Details 块不承载光标（details 语义=折叠内容；半流期未闭合走文本行路径，
+                // 与 Image 同向——闭合终态才成块，无闪变）
+                is MdBlock.Details -> last
                 is MdBlock.Table -> last.copy(
                     rows = last.rows.mapIndexed { idx, row ->
                         // 光标接到最后一行末单元格（与 Paragraph/ListBlock 同型）；无表体

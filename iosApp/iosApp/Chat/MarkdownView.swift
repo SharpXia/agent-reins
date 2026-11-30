@@ -372,7 +372,54 @@ private struct LiteBlockView: View {
             } else {
                 ExternalLinkChip(url: url)
             }
+        case let .details(summary, inner):
+            LiteDetailsView(summary: summary, blocks: inner,
+                            imagePages: imagePages, onOpenImage: onOpenImage)
         }
+    }
+}
+
+/// `<details>` 折叠块渲染（2026-11-30 HTML+markdown 混合解析轮）：summary 行 = 折叠箭头
+/// + markdown 内联文本（点按展开/收起，默认折叠——details 语义）；体 = 递归解析产物
+/// 复用 LiteBlockView（markdown 全管线：列表/表格/代码块/图片照常）。缩进 + 淡底区分
+/// 折叠域；光标不进折叠块（流式期半截 details 走文本行路径）。
+private struct LiteDetailsView: View {
+    @Environment(\.inkColors) private var c
+    @State private var expanded = false
+    let summary: AttributedString
+    let blocks: [LiteBlock]
+    var imagePages: [URL] = []
+    var onOpenImage: (([URL], Int) -> Void)? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) { expanded.toggle() }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(c.textSecondary)
+                        .frame(width: 12)
+                    Text(summary)
+                        .multilineTextAlignment(.leading)
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            if expanded, !blocks.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(blocks) { block in
+                        LiteBlockView(block: block, imagePages: imagePages, onOpenImage: onOpenImage)
+                    }
+                }
+                .padding(.leading, 18)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 8).fill(c.surfaceTertiary.opacity(0.5)))
     }
 }
 
@@ -533,6 +580,10 @@ struct LiteBlock: Identifiable {
         /// AttributedString 解析不支持图片（静默丢弃），生图输出与外链图由此进渲染面。
         /// 渲染口径（与桌面同型）：https 内联、http（含 agent 局域网地址）降级链接 chip。
         case image(URL)
+        /// HTML `<details>` 折叠块（2026-11-30 HTML+markdown 混合解析轮）：summary 为
+        /// AttributedString（markdown 内联解析），blocks = 体内容递归解析产物（markdown
+        /// 全管线复用）。渲染 = DisclosureGroup（默认折叠，点 summary 展开）。
+        case details(summary: AttributedString, blocks: [LiteBlock])
     }
 
     let id: Int
@@ -556,8 +607,13 @@ enum LiteMarkdownParser {
     static func parse(_ raw: String) -> [LiteBlock] {
         // v1.2.0 多模态：整行图片节点先行抽出（逐行扫描，非图行按原序归并成块交给既有
         // Foundation 管线）；合并产物重编号保证 id 唯一（image 块与文本块 id 空间不重叠）。
+        // HTML 兼容（2026-11-30 HTML+markdown 混合解析轮）：围栏外逐行做 HTML 预处理
+        // （br/内联标签转 markdown、残余标签剥离、实体解码），`<details>` 整块抽出折叠
+        // （体内容递归 parse=markdown 全管线复用），`<script>/<style>` 整块丢弃。围栏内
+        // 原样不动（代码里的 `<` 字面量不受影响）。
         var blocks: [LiteBlock] = []
         var pending: [Substring] = []
+        var fenceMarker: String? = nil
 
         func flushPending() {
             guard !pending.isEmpty else { return }
@@ -566,16 +622,164 @@ enum LiteMarkdownParser {
             blocks.append(contentsOf: parseTextChunk(chunk))
         }
 
-        for line in raw.split(separator: "\n", omittingEmptySubsequences: false) {
+        let lines = raw.split(separator: "\n", omittingEmptySubsequences: false)
+        var i = 0
+        while i < lines.count {
+            let line = lines[i]
+            let t = line.trimmingCharacters(in: .whitespaces)
+            // 围栏跟踪：fence 内原样收（代码里的 `<` 字面量与 HTML 标签形态不动）。
+            if let marker = fenceMarker {
+                if t.hasPrefix(marker) { fenceMarker = nil }
+                pending.append(line)
+                i += 1
+                continue
+            }
+            if t.hasPrefix("```") || t.hasPrefix("~~~") {
+                fenceMarker = String(t.prefix(3))
+                pending.append(line)
+                i += 1
+                continue
+            }
+            // <script>/<style> 整块丢弃（ Never 展示不可信标记内容）。
+            let lower = t.lowercased()
+            if lower.hasPrefix("<script") || lower.hasPrefix("<style") {
+                flushPending()
+                let closer = lower.hasPrefix("<script") ? "</script>" : "</style>"
+                // 同行闭合形态（<script>…</script> 单行）：只丢本行，不得吞掉后续行
+                if lower.contains(closer) {
+                    i += 1
+                    continue
+                }
+                i += 1
+                while i < lines.count, !lines[i].lowercased().contains(closer) { i += 1 }
+                i += 1
+                continue
+            }
+            // 整行图片节点（v1.2.0 既有口径）。
             if let url = imageOnlyLine(line) {
                 flushPending()
-                blocks.append(LiteBlock(id: blocks.count, kind: .image(url)))
-            } else {
-                pending.append(line)
+                blocks.append(LiteBlock(id: 0, kind: .image(url)))
+                i += 1
+                continue
             }
+            // <details> 整块抽出折叠（行首标签判定；未闭合=流式半截，按普通文本行走）。
+            if lower.hasPrefix("<details") {
+                var chunk: [String] = []
+                var found = false
+                var j = i
+                while j < lines.count {
+                    chunk.append(String(lines[j]))
+                    if lines[j].lowercased().contains("</details>") { found = true; break }
+                    j += 1
+                }
+                if found {
+                    flushPending()
+                    let raw = chunk.joined(separator: "\n")
+                    blocks.append(LiteBlock(id: 0, kind: .details(
+                        summary: detailsSummary(raw),
+                        blocks: parse(detailsBody(raw)),
+                    )))
+                    i = j + 1
+                    continue
+                }
+            }
+            pending.append(Substring(htmlTransform(String(line))))
+            i += 1
         }
         flushPending()
         return blocks.enumerated().map { LiteBlock(id: $0.offset, kind: $0.element.kind) }
+    }
+
+    /// `<details>` 块体内容（`</summary>` 之后、`</details>` 之前原文；无独立 summary 标签
+    /// 时去壳取余文）。递归 parse 内再做 HTML 预处理（体内容 markdown 全管线复用）。
+    private static func detailsBody(_ raw: String) -> String {
+        var body = raw
+        if let sClose = body.range(of: "</summary>", options: .caseInsensitive),
+           let dClose = body.range(of: "</details>", options: .caseInsensitive, range: sClose.upperBound..<body.endIndex) {
+            body = String(body[sClose.upperBound..<dClose.lowerBound])
+        } else {
+            body = htmlTransform(body)
+            if let open = body.range(of: "<details>", options: .caseInsensitive) {
+                body = String(body[open.upperBound...])
+            }
+            body = body.replacingOccurrences(of: "</details>", with: "", options: .caseInsensitive)
+        }
+        return body
+    }
+
+    /// `<details>` 块 summary 文本（`<summary>…</summary>` 内原文；缺席/未闭合回落「详情」）。
+    /// markdown 内联解析失败回落纯文本。
+    private static func detailsSummary(_ raw: String) -> AttributedString {
+        var s = raw
+        if let open = s.range(of: "<summary>", options: .caseInsensitive),
+           let close = s.range(of: "</summary>", options: .caseInsensitive, range: open.upperBound..<s.endIndex) {
+            s = String(s[open.upperBound..<close.lowerBound])
+        } else {
+            // 单行形态无独立 summary 标签或缺席：去壳取余文（兜底「详情」）
+            s = htmlTransform(s)
+            if let open = s.range(of: "<details>", options: .caseInsensitive) {
+                s = String(s[open.upperBound...])
+            }
+            s = s.replacingOccurrences(of: "</details>", with: "", options: .caseInsensitive)
+            s = s.replacingOccurrences(of: "</summary>", with: "", options: .caseInsensitive)
+            s = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (try? AttributedString(markdown: s, options: options)) ?? AttributedString(s.isEmpty ? "详情" : s)
+        }
+        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (try? AttributedString(markdown: t, options: options)) ?? AttributedString(t.isEmpty ? "详情" : t)
+    }
+
+    /// HTML 预处理（围栏外行/块）：①`<a href>` → markdown 链接；②常用内联标签转 markdown
+    /// 记号（b/strong→**、i/em→*、del/s→~~、code→`）；③`<br>` → 换行；④残余标签剥离；
+    /// ⑤常见实体解码。仅对「含 HTML 标签形态」的文本生效门槛化——无标签的行零改动
+    /// （`a < b` 一类字面量不吃）。未配对的杂散记号按字面渲染（markdown 语义），可接受。
+    private static let anchorRegex = try! NSRegularExpression(
+        pattern: #"<a\s+href="([^"]*)"[^>]*>(.*?)</a>"#,
+        options: [.caseInsensitive, .dotMatchesLineSeparators],
+    )
+    private static let residualTagRegex = try! NSRegularExpression(
+        pattern: #"</?[a-zA-Z][a-zA-Z0-9]*(\s[^>]*)?/?>"#,
+        options: [.caseInsensitive],
+    )
+    private static let brRegex = try! NSRegularExpression(
+        pattern: #"<br\s*/?\s*>"#,
+        options: [.caseInsensitive],
+    )
+
+    static func htmlTransform(_ raw: String) -> String {
+        guard raw.contains("<") || raw.contains("&") else { return raw }
+        var s = raw
+        // ① 锚链接
+        s = anchorRegex.stringByReplacingMatches(
+            in: s, range: NSRange(s.startIndex..., in: s),
+            withTemplate: "[$2]($1)",
+        )
+        // ③ br（先于标签剥离，换行语义保留）
+        s = brRegex.stringByReplacingMatches(
+            in: s, range: NSRange(s.startIndex..., in: s),
+            withTemplate: "\n",
+        )
+        // ② 内联格式标签 → markdown 记号
+        for (open, close, mark) in [("b", "/b", "**"), ("strong", "/strong", "**"),
+                                     ("i", "/i", "*"), ("em", "/em", "*"),
+                                     ("del", "/del", "~~"), ("s", "/s", "~~"),
+                                     ("code", "/code", "`")] {
+            s = s.replacingOccurrences(of: "<\(open)>", with: mark, options: .caseInsensitive)
+            s = s.replacingOccurrences(of: "<\(close)>", with: mark, options: .caseInsensitive)
+        }
+        // ④ 残余标签剥离（仅当仍含标签形态；无门槛会吃字面 `<>`，此处行已含 `<` 才进来）
+        if residualTagRegex.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)) != nil {
+            s = residualTagRegex.stringByReplacingMatches(
+                in: s, range: NSRange(s.startIndex..., in: s),
+                withTemplate: "",
+            )
+        }
+        // ⑤ 常见实体解码
+        for (ent, ch) in [("&amp;", "&"), ("&lt;", "<"), ("&gt;", ">"),
+                          ("&quot;", "\""), ("&#39;", "'"), ("&nbsp;", " ")] {
+            s = s.replacingOccurrences(of: ent, with: ch)
+        }
+        return s
     }
 
     /// 既有 Foundation 解析管线（原 parse 主体，未动）——只处理不含整行图片节点的文本段。
@@ -922,7 +1126,7 @@ enum LiteMarkdownParser {
 
 /// 解析结果缓存：行滚回视口重建 view 不再重解析。流式文本走 ShimmerText 不经此处，
 /// 不会被逐 delta 的中间态污染，因此短消息也一并缓存（此前 <120 字符每次物化都重解析）。
-private enum LiteMarkdownCache {
+enum LiteMarkdownCache {
     final class Box {
         let blocks: [LiteBlock]
         init(_ blocks: [LiteBlock]) { self.blocks = blocks }

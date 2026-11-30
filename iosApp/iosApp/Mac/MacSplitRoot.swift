@@ -274,10 +274,25 @@ struct MacSplitRoot: View {
     /// 当前选中会话的显示名（label 空 = agentId 兜底，与 HubConversationRow.title 同口径——
     /// main 族卡即 agent 名）渲染进窗口工具栏左位；未选择会话/设置 tab 回落 app 名。
     /// 绑定 selected 值对象变化自动刷新（切会话即换标题）。
+    ///
+    /// **进行中状态拼入标题（2026-11-30 用户反馈「agent name 右侧没有思考中/处理中状态」）**：
+    /// HubChatView 的 principal 标题项（bot+名+思考态+动画省略号，iOS 树载体）在 Catalyst
+    /// NavigationSplitView detail 列上**整体不渲染**（AX 实锤：toolbar 只剩 Sidebar/新建/More
+    /// 三钮，trailing 项都在唯独 principal 被吞）——iOS 的标题态载体在 Mac 树不存在。窗口
+    /// title 文本（navigationTitle）是 Mac 上唯一稳定标题位，据此把「思考中/处理中」拼进
+    /// 标题文本（name · 思考中…，AnimatedEllipsis 动画无法进 title 文本，静态字承担状态）。
+    /// 判据与 iOS principal 同源：agentBusy = isThinkingNow ∨ liveSelected.hasActiveRun，
+    /// thinkingIndicator 显示偏好同门。liveSelected/conversations 变化即重算（切会话/run
+    /// 翻转窗口标题即时跟随）。
     private var windowTitle: String {
         guard hub.selectedTab != 1, let c = hub.selected else { return "AgentReins" }
-        if !c.label.isEmpty { return c.label }
-        return c.agentId.isEmpty ? "AgentReins" : c.agentId
+        var name = c.label.isEmpty ? c.agentId : c.agentId
+        if name.isEmpty { name = "AgentReins" }
+        if hub.thinkingIndicator {
+            let busy = hub.isThinkingNow || hub.liveSelected?.hasActiveRun == true
+            if busy { name += hub.isThinkingNow ? " · 思考中…" : " · 处理中…" }
+        }
+        return name
     }
 }
 

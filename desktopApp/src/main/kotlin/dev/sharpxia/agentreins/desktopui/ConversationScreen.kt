@@ -849,8 +849,11 @@ internal fun ConversationScreen(
         }
     }
     val interactiveCard: Pair<String, SlashCommand>? = run {
+        // 失败行不武装卡（2026-11-30 装机反馈加固）：失败的裸命令永远没有回复——若它成为
+        // lastBare（历史上哨兵序置底时恰好劫持 17:53 的 /model 交换嗅探=无卡根因之一），
+        // 扫描其后不存在回复即整段不出卡。忽略失败行 = 卡期待只挂在真实送达的命令上。
         val lastBareIdx = messages.indexOfLast {
-            it.role == "user" && run {
+            it.role == "user" && it.uiState != "failed" && it.state != "failed" && run {
                 val t = it.content.trim().lowercase()
                 t.startsWith("/") && interactiveCommandFor(t.removePrefix("/")) != null
             }

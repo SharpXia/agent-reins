@@ -3772,11 +3772,15 @@ struct SelectableBodyText: UIViewRepresentable {
     /// 换行宽度」）：原实现原样回提案宽——UITextView 系气泡即整行拉满（短句「噢?」也占满
     /// 640 帽宽）。改=量内容理想宽（单行极限宽）与提案宽取小：短句贴内容、长文到换行宽
     /// 才折行；高按折后宽实测。宽度上取整防 CJK 分数宽截字。
+    /// 类型纪律（CI 工具链实证）：极值量必须显式 CGFloat 常量——`.greatestFiniteMagnitude`
+    /// 字面量成员查在 CI Swift 下歧义（本地工具链宽容=本地门禁盲区），concrete 值 100_000
+    /// 语义等价（单行理想宽测度不可能超 10 万 pt）。
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
         guard let available = proposal.width, available.isFinite, available > 0 else { return nil }
-        let ideal = uiView.sizeThatFits(CGSize(width: .greatestFiniteMagnitude, height: .greatestFiniteMagnitude)).width
+        let huge: CGFloat = 100_000
+        let ideal = uiView.sizeThatFits(CGSize(width: huge, height: huge)).width
         let width = min(ideal.rounded(.up), available)
-        let height = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
+        let height = uiView.sizeThatFits(CGSize(width: width, height: huge)).height
         return CGSize(width: width, height: max(height.rounded(.up), 1))
     }
 }

@@ -99,10 +99,15 @@ internal fun slashCommandKey(raw: String): String = raw.removePrefix("/")
 internal fun mergedSlashCommands(dynamic: List<CommandListItem>): List<SlashCommand> {
     if (dynamic.isEmpty()) return SlashCommandCatalog.all
     val merged = LinkedHashMap<String, SlashCommand>()
+    val displayKeys = mutableSetOf<String>()
     dynamic.forEach { item ->
         val display = item.textAliases?.firstOrNull()?.takeIf { it.isNotEmpty() }
             ?.let { if (it.startsWith("/")) it else "/$it" }
             ?: ("/" + item.name)
+        // 面板重复修复（2026-12-02 用户反馈「/compact 为什么有两个」）：显示名同占位——
+        // 动态 compress 经 textAliases[0] 显示为 /compact，规范键（compress）拦不住静态
+        // 内置 /compact 行 → 面板两行同名。显示名键一并登记，静态同名行让位。
+        displayKeys.add(slashCommandKey(display))
         // v1.1 additive 2026-11-08 修复轮：首参选项闭集透传（交互卡数据面）——取第一个带
         // choices 的参数（args 有界视图白名单 name/required/choices）。
         val interactiveArg = item.args?.firstOrNull { !it.choices.isNullOrEmpty() }
@@ -114,7 +119,10 @@ internal fun mergedSlashCommands(dynamic: List<CommandListItem>): List<SlashComm
             argName = interactiveArg?.name,
         )
     }
-    SlashCommandCatalog.all.forEach { cmd -> merged.putIfAbsent(slashCommandKey(cmd.name), cmd) }
+    SlashCommandCatalog.all.forEach { cmd ->
+        val key = slashCommandKey(cmd.name)
+        if (key !in merged && key !in displayKeys) merged[key] = cmd
+    }
     return merged.values.toList()
 }
 

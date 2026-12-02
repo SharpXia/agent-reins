@@ -1,5 +1,6 @@
 package dev.sharpxia.agentreins.desktopui
 
+import dev.sharpxia.agentreins.hub.projection.CommandListItem
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -69,6 +70,27 @@ class SlashCommandRulesTest {
         assertTrue(SlashCommandCatalog.suggestions("/steer\t").isEmpty())
         assertTrue(SlashCommandCatalog.suggestions("/followup\n").isEmpty())
         assertTrue(SlashCommandCatalog.suggestions("/steer 引导文本").isEmpty())
+    }
+
+    @Test
+    fun mergedDedupesStaticAgainstDynamicDisplayAlias() {
+        // 面板重复修复（2026-12-02 用户反馈「/compact 为什么有两个」）：动态 compress 经
+        // textAliases[0] 显示为 /compact，规范键（compress）拦不住静态内置 /compact →
+        // 修复前面板两行同名。显示名键同占位后静态同名行让位。
+        val dynamic = listOf(
+            CommandListItem(
+                name = "compress",
+                textAliases = listOf("/compact"),
+                description = "Compress conversation context",
+                source = "native",
+                acceptsArgs = true,
+            ),
+        )
+        val merged = mergedSlashCommands(dynamic)
+        // /compact 恰一行（动态 compress 别名行在前）；静态未覆盖行按设计保留
+        assertEquals(1, merged.count { it.name == "/compact" })
+        assertEquals("Compress conversation context", merged.first().summary) // 动态行在前
+        assertEquals(listOf("/new", "/stop", "/status", "/steer", "/followup"), merged.drop(1).map { it.name })
     }
 
     @Test

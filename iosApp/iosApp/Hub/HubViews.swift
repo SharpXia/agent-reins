@@ -2147,10 +2147,15 @@ private enum SlashCommandCatalog {
             // v1.1 additive 2026-11-08 修复轮：首参选项闭集透传（交互卡数据面）——取第一个
             // 带 choices 的参数（args 有界视图白名单 name/required/choices）。
             let interactiveArg = item.args?.first { !($0.choices ?? []).isEmpty }
+            let displayName = item.textAliases?.first
+                .flatMap { $0.isEmpty ? nil : ($0.hasPrefix("/") ? $0 : "/" + $0) }
+                ?? "/" + item.name
+            // 面板重复修复（2026-12-02 用户反馈「/compact 为什么有两个」）：显示名同占位——
+            // 动态 compress 经 textAliases[0] 显示为 /compact，归一键（compress）拦不住
+            // 静态内置 /compact 行 → 面板两行同名。显示名进 seen 后静态同名行让位。
+            seen.insert(normalizedKey(displayName))
             merged.append(SlashCommand(
-                name: item.textAliases?.first
-                    .flatMap { $0.isEmpty ? nil : ($0.hasPrefix("/") ? $0 : "/" + $0) }
-                    ?? "/" + item.name,
+                name: displayName,
                 summary: item.description_,
                 takesArgument: item.acceptsArgs,
                 choices: interactiveArg?.choices,
@@ -2195,10 +2200,10 @@ private struct SlashCommandPanel: View {
                                 HStack(spacing: 10) {
                                     Text(cmd.name)
                                         .font(.callout.monospaced().weight(.semibold))
-                                        // tint 债清账轮（2026-11-21）：Color.accentColor → 令牌
-                                        // ——全局 tint 仍=ink，字面量暗色下近白失去强调（对位桌面
-                                        // ConversationScreen 同位 primary 色）。
-                                        .foregroundStyle(ink.accent)
+                                        // 命令名主文字色（2026-12-02 用户口径「斜杠命令字色黑色不要
+                                        // 蓝色」）：accent → ink 正文色（对位桌面同位 primary；链接
+                                        // /交互强调的 accent 语义面不含面板命令名）。
+                                        .foregroundStyle(ink.ink)
                                     Text(cmd.summary)
                                         .font(.footnote)
                                         .foregroundStyle(.secondary)
@@ -3763,10 +3768,16 @@ struct SelectableBodyText: UIViewRepresentable {
         ]
     }
 
+    /// 气泡贴内容宽（2026-12-02 用户反馈「发送方气泡怎么这么长，期望跟随内容宽度，最大为
+    /// 换行宽度」）：原实现原样回提案宽——UITextView 系气泡即整行拉满（短句「噢?」也占满
+    /// 640 帽宽）。改=量内容理想宽（单行极限宽）与提案宽取小：短句贴内容、长文到换行宽
+    /// 才折行；高按折后宽实测。宽度上取整防 CJK 分数宽截字。
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
-        guard let w = proposal.width, w.isFinite, w > 0 else { return nil }
-        let size = uiView.sizeThatFits(CGSize(width: w, height: .greatestFiniteMagnitude))
-        return CGSize(width: w, height: max(size.height, 1))
+        guard let available = proposal.width, available.isFinite, available > 0 else { return nil }
+        let ideal = uiView.sizeThatFits(CGSize(width: .greatestFiniteMagnitude, height: .greatestFiniteMagnitude)).width
+        let width = min(ideal.rounded(.up), available)
+        let height = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
+        return CGSize(width: width, height: max(height.rounded(.up), 1))
     }
 }
 #endif

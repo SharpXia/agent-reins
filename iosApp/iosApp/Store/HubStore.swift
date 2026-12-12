@@ -583,6 +583,10 @@ final class HubStore {
         bridge.hubWatchConversations { [weak self] list in
             guard let self else { return }
             self.conversations = list
+            // 同一 Agent 换了 session，旧详情不能继续向不可见的会话发送，也不能把草稿带到新目标。
+            if let old = self.selected, !list.contains(where: { $0.conversationId == old.conversationId }) {
+                self.closeConversation()
+            }
         }
     }
 

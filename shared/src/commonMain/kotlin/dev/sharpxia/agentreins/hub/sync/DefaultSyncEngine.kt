@@ -4,6 +4,7 @@ import dev.sharpxia.agentreins.hub.HubServerFrame
 import dev.sharpxia.agentreins.hub.HubWsClient
 import dev.sharpxia.agentreins.hub.HubApi
 import dev.sharpxia.agentreins.hub.auth.TokenManager
+import dev.sharpxia.agentreins.hub.projection.ConversationRow
 import dev.sharpxia.agentreins.hub.projection.EventEnvelope
 import dev.sharpxia.agentreins.hub.projection.EventProjector
 import dev.sharpxia.agentreins.hub.projection.SnapshotResponse
@@ -55,9 +56,10 @@ class DbEventCursorStore(private val db: HubDatabase) : EventCursorStore {
     }
 }
 
-private fun EventEnvelope.isRunEdge() = when (type) {
+private fun EventEnvelope.changesConversationList() = when (type) {
     EventEnvelope.RUN_STARTED, EventEnvelope.RUN_COMPLETED,
-    EventEnvelope.RUN_ABORTED, EventEnvelope.RUN_FAILED -> true
+    EventEnvelope.RUN_ABORTED, EventEnvelope.RUN_FAILED,
+    EventEnvelope.SESSION_CREATED, EventEnvelope.SESSION_REMOVED -> true
     else -> false
 }
 
@@ -97,7 +99,7 @@ class DefaultSyncEngine(
      */
     private val applyMutex = Mutex()
     private val calibrationMutex = Mutex()
-    private var runRevision = 0L // 仅在 applyMutex 内读写；流式 delta 不使列表请求作废。
+    private var listRevision = 0L // 仅在 applyMutex 内读写；流式 delta 不使列表请求作废。
 
     private suspend fun markSeen(id: String): Boolean = seenMutex.withLock {
         val fresh = seen.add(id)
@@ -111,7 +113,7 @@ class DefaultSyncEngine(
             projector.applySnapshot(snap)
             cursors.updateSnapshotWatermark(snap.snapshotWatermark)
             cursors.updateEventCursor(snap.snapshotWatermark)
-            runRevision++
+            listRevision++
         }
         return snap
     }
@@ -147,17 +149,22 @@ class DefaultSyncEngine(
         // 并发列表请求按序完成。网络等待不占事件锁；请求期间若已收到更新的 run 边沿，
         // 旧列表不能清掉刚出现的 Stop，也不能复活已结束的 run。WSS 边沿另有合并校准。
         calibrationMutex.withLock {
-            val revision = applyMutex.withLock { runRevision }
+            val revision = applyMutex.withLock { listRevision }
             var cursor: String? = null
             val visited = mutableSetOf<String>()
+            val rows = mutableListOf<ConversationRow>()
+            var complete: Boolean
             do {
                 val page = auth.withBearer { api.conversations(limit = 200, cursor = cursor) }
-                applyMutex.withLock {
-                    if (revision != runRevision) return
-                    if (page.conversations.isNotEmpty()) projector.applyConversations(page.conversations)
-                }
+                rows.addAll(page.conversations)
+                complete = !page.hasMore
                 cursor = page.nextCursor
-            } while (page.hasMore && !cursor.isNullOrBlank() && visited.add(cursor))
+            } while (!complete && !cursor.isNullOrBlank() && visited.add(cursor))
+            // 一次提交避免分页暂时换卡。游标缺失或回环时只补行，不据此认定旧卡已离场。
+            applyMutex.withLock {
+                if (revision != listRevision) return
+                projector.applyConversations(rows, complete)
+            }
         }
     }
 
@@ -170,7 +177,7 @@ class DefaultSyncEngine(
             if (c != null && e.id <= c) return@withLock // 幂等 + 水位裁决（ULID 字典序=时间序）
             if (markSeen(e.id)) return@withLock
             projector.applyEvent(e)
-            if (e.isRunEdge()) runRevision++
+            if (e.changesConversationList()) listRevision++
             if (c == null || e.id > c) cursors.updateEventCursor(e.id)
             createSettled = isConversationCreateSettled(e)
         }
@@ -310,7 +317,7 @@ class DefaultSyncScheduler(
                     try {
                         ws.frames().collect { frame ->
                             onFrame(frame)
-                            if (frame is HubServerFrame.Event && frame.event.isRunEdge()) edges.trySend(Unit)
+                            if (frame is HubServerFrame.Event && frame.event.changesConversationList()) edges.trySend(Unit)
                         }
                     } finally {
                         calibration.cancel()

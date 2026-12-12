@@ -17,8 +17,9 @@ interface EventProjector {
     /**
      * 会话列表校准（08 §4.2 #7；R4 周期校准的卡片面）：服务端列表行 upsert 合并——
      * 新会话卡出现、既有卡字段对齐；**不清表**（与快照整体覆盖不同：仅对账、不回滚事件已推进的本地态）。
+     * complete 仅用于成功取完所有页的列表。缺页或单页补丁不能淘汰未返回的卡片。
      */
-    fun applyConversations(rows: List<ConversationRow>)
+    fun applyConversations(rows: List<ConversationRow>, complete: Boolean = false)
 
     fun applyEvent(envelope: EventEnvelope)
 }

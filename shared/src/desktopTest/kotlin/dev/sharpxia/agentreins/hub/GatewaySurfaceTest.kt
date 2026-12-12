@@ -84,6 +84,76 @@ class GatewaySurfaceTest {
         assertEquals("主线改", recalibrated.label)
     }
 
+    @Test
+    fun legacyCacheShowsOneWholeCardPerGatewayAndAgent() = runTest {
+        val db = newDb()
+        val p = DefaultEventProjector(db)
+        val snapshot = fixtureSnapshot()
+        val main = snapshot.conversations.single().copy(label = "main-probe-20261212", lastActiveAt = T1)
+        val old = main.copy(conversationId = "old", lastActiveAt = T0, unreadCount = 9,
+            hasActiveRun = true, activeRunId = "old-run")
+        val other = main.copy(conversationId = "other", gatewayId = GW2, hasActiveRun = true, activeRunId = "other-run")
+        val unknown = main.copy(agentId = "")
+        p.applySnapshot(snapshot.copy(conversations = listOf(
+            main, old, old.copy(conversationId = "fork", activeRunId = null), other,
+            unknown.copy(conversationId = "a"), unknown.copy(conversationId = "b"),
+        )))
+        // 模拟直接升级、尚未第一次联网时的 0.5.36 缓存。
+        db.hubQueries.setConversationActiveRun(1L, null, CONV)
+        val cards = client(db, backgroundScope).observeConversations().first()
+        assertEquals(setOf(CONV, "other", "a", "b"), cards.map { it.conversationId }.toSet())
+        val shown = cards.single { it.gatewayId == GW && it.agentId == "main" }
+        assertFalse(shown.hasActiveRun)
+        assertEquals(null, shown.activeRunId)
+        assertEquals(0, shown.unread)
+        assertEquals("other-run", cards.single { it.gatewayId == GW2 }.activeRunId)
+    }
+
+    @Test
+    fun snapshotAndFullCalibrationRejectPhantomRunAndReleaseQueue() {
+        val db = newDb()
+        val p = DefaultEventProjector(db)
+        val snapshot = fixtureSnapshot()
+        val bad = snapshot.conversations.single().copy(hasActiveRun = true)
+        p.applySnapshot(snapshot.copy(conversations = listOf(bad)))
+        assertEquals(0L, db.hubQueries.selectConversation(CONV).executeAsOne().hasActiveRun)
+        db.hubQueries.setConversationActiveRun(1L, "expired", CONV)
+        db.hubQueries.upsertMessage("q", CONV, 2, "user", "cards-probe-20261212", "final",
+            "queued", null, "key", T0, null, null)
+        p.applyConversations(listOf(bad), complete = true)
+        val card = db.hubQueries.selectConversation(CONV).executeAsOne()
+        assertEquals(0L, card.hasActiveRun)
+        assertEquals(null, card.activeRunId)
+        assertEquals("delivered", db.hubQueries.selectMessage("q").executeAsOne().uiState)
+        p.applyConversations(listOf(bad.copy(activeRunId = "  ")), complete = true)
+        assertEquals(0L, db.hubQueries.selectConversation(CONV).executeAsOne().hasActiveRun)
+    }
+
+    @Test
+    fun replacementUsesStableTieBreakWithoutRetargetingLearnedKeysOrDeletingHistory() = runTest {
+        val db = newDb()
+        val p = DefaultEventProjector(db)
+        val snapshot = fixtureSnapshot()
+        val old = snapshot.conversations.single()
+        val newer = old.copy(conversationId = "Z", label = "replace-probe-20261212")
+        p.applySnapshot(snapshot)
+        db.hubQueries.upsertMessage("history", CONV, 1, "assistant", "abc", "final",
+            "delivered", null, null, T0, null, null)
+        db.hubQueries.upsertConvKey(GW, "learned", CONV)
+        db.hubQueries.upsertSessionAgent(GW, "learned", "main")
+        db.hubQueries.upsertSessionAgent(GW, "inferred", "main")
+        p.applyConversations(listOf(newer, old))
+        val cards = client(db, backgroundScope).observeConversations()
+        assertEquals("Z", cards.first().single().conversationId)
+        assertEquals(CONV, db.hubQueries.selectConversationByKey(GW, "learned").executeAsOne().conversationId)
+        assertEquals("Z", db.hubQueries.selectConversationByKey(GW, "inferred").executeAsOne().conversationId)
+        p.applyConversations(listOf(old), complete = true)
+        assertEquals(CONV, cards.first().single().conversationId)
+        p.applyConversations(listOf(newer), complete = true)
+        assertEquals("Z", cards.first().single().conversationId)
+        assertEquals(CONV, db.hubQueries.selectMessage("history").executeAsOne().conversationId)
+    }
+
     // ── ② observeGateways：快照 gateways + agentsJson 结构化透出 ──
 
     @Test

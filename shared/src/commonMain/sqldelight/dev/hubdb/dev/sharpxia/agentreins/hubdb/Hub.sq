@@ -295,8 +295,8 @@ ON CONFLICT(gatewayId, sessionKey) DO UPDATE SET
 upsertConvKeyTwoHop:
 INSERT INTO hubConvKeys(gatewayId, sessionKey, conversationId, twoHop) VALUES (?, ?, ?, 1)
 ON CONFLICT(gatewayId, sessionKey) DO UPDATE SET
-  conversationId = excluded.conversationId,
-  twoHop = CASE WHEN hubConvKeys.twoHop = 0 THEN 0 ELSE 1 END;
+  conversationId = excluded.conversationId
+WHERE hubConvKeys.twoHop = 1;
 
 -- v7 wp-4：session 域两跳暂存（未映射 session.created/updated；幂等，agentId 取最新值）
 upsertSessionAgent:
@@ -330,10 +330,10 @@ SELECT * FROM hubSessionAgents WHERE gatewayId = ? AND agentId = ?;
 
 selectConversationIdByAgent:
 SELECT conversationId FROM hubConversations WHERE gatewayId = ? AND agentId = ?
-ORDER BY lastActiveAt DESC LIMIT 1;
+ORDER BY lastActiveAt DESC, conversationId DESC LIMIT 1;
 
 selectConversations:
-SELECT * FROM hubConversations ORDER BY lastActiveAt DESC;
+SELECT * FROM hubConversations ORDER BY lastActiveAt DESC, conversationId DESC;
 
 deleteConversation:
 DELETE FROM hubConversations WHERE conversationId = ?;

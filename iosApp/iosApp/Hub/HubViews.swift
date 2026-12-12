@@ -1828,6 +1828,12 @@ struct HubChatView: View {
             Text("仅从本机删除显示；服务端历史不受影响，重新同步后可能重新出现。")
         }
         .onAppear { hub.open(conv) }
+        #if !targetEnvironment(macCatalyst)
+        // NavigationLink 推入的详情也要随列表退场。Mac 分栏由 selected 控制。
+        .onChange(of: liveConv != nil) { _, visible in
+            if !visible { dismiss() }
+        }
+        #endif
         .onDisappear { if hub.selected?.conversationId == conv.conversationId { hub.closeConversation() } }
         // UxPlan item2：菜单 ⌘⌫ 删除请求消费——复用本页既有终态确认弹层（deletingConversation）
         // 与 dismiss 关页链；确认语义留在视图层，store 只置位（Mac/MacCommands.swift 触发）。

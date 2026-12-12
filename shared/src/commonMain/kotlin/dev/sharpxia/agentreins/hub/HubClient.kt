@@ -493,13 +493,20 @@ class DefaultHubClient(
     fun observeConversations(): Flow<List<UiConversation>> {
         val db = db ?: return flowOf(emptyList())
         return db.hubQueries.selectConversations().asFlow().mapToList(scope.coroutineContext).map { rows ->
-            rows.map {
+            // 旧缓存和 v1.6 服务端可能返回同一 Agent 的多条主线。SQL 已按 #7 排序，
+            // 整行选取，禁止将另一个 session 的运行态、未读或停止目标拼到当前会话。
+            val seen = mutableSetOf<Pair<String, String>>()
+            rows.mapNotNull {
+                if (it.gatewayId.isNotBlank() && it.agentId.isNotBlank() &&
+                    !seen.add(it.gatewayId to it.agentId)
+                ) return@mapNotNull null
+                val run = it.activeRunId?.takeIf { id -> it.hasActiveRun == 1L && id.isNotBlank() }
                 UiConversation(
                     conversationId = it.conversationId, gatewayId = it.gatewayId,
                     label = it.label, agentId = it.agentId,
                     preview = it.lastMessagePreview, lastSeq = it.lastSeq, lastActiveAt = it.lastActiveAt,
-                    unread = it.unreadCount.toInt(), hasActiveRun = it.hasActiveRun == 1L,
-                    activeRunId = it.activeRunId, reconciling = it.reconciling == 1L,
+                    unread = it.unreadCount.toInt(), hasActiveRun = run != null,
+                    activeRunId = run, reconciling = it.reconciling == 1L,
                 )
             }
         }
@@ -1127,7 +1134,7 @@ private class TappedEventProjector(
     private val tap: (EventEnvelope) -> Unit,
 ) : EventProjector {
     override fun applySnapshot(snapshot: SnapshotResponse) = base.applySnapshot(snapshot)
-    override fun applyConversations(rows: List<ConversationRow>) = base.applyConversations(rows)
+    override fun applyConversations(rows: List<ConversationRow>, complete: Boolean) = base.applyConversations(rows, complete)
     override fun applyEvent(envelope: EventEnvelope) {
         base.applyEvent(envelope)
         tap(envelope)

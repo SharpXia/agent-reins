@@ -230,7 +230,7 @@ class DefaultCommandClient(
         // 提交未达（FAILED/网络失败）的消息不登记，避免「没发出的消息」给会话开准入
         if (type == "message.send" && conversationId != null) {
             val runActive = db.hubQueries.selectConversation(conversationId).executeAsOneOrNull()
-                ?.hasActiveRun == 1L
+                ?.let { it.hasActiveRun == 1L && !it.activeRunId.isNullOrBlank() } == true
             db.hubQueries.upsertMessage(
                 messageId = key, conversationId = conversationId, seq = Long.MAX_VALUE,
                 role = "user", content = optimisticContent ?: payload(key), state = "final", reason = null,

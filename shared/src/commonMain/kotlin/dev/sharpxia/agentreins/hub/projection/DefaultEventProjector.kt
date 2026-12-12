@@ -229,6 +229,7 @@ class DefaultEventProjector(
             db.hubQueries.clearMessages()
             db.hubQueries.clearReadCursors()
             snapshot.conversations.forEach { c ->
+                val run = c.activeRunId?.takeIf { c.hasActiveRun && it.isNotBlank() }
                 db.hubQueries.upsertConversation(
                     conversationId = c.conversationId,
                     gatewayId = c.gatewayId, // v5（wp-11）：required 字段落库，不再投影即丢
@@ -238,11 +239,8 @@ class DefaultEventProjector(
                     lastSeq = c.lastSeq,
                     lastActiveAt = c.lastActiveAt,
                     unreadCount = c.unreadCount.toLong(),
-                    hasActiveRun = if (c.hasActiveRun) 1L else 0L,
-                    // v6（wp-3 活跃 run 权威回填）：快照行带出服务端 runs RUNNING 权威 runId
-                    //（老服务端行无此字段即 null，upsert 三级合并保留事件习得值）——冷启动后
-                    // Stop 按钮即刻可用，与事件路径 setConversationActiveRun 共用同一列。
-                    activeRunId = c.activeRunId,
+                    hasActiveRun = if (run != null) 1L else 0L,
+                    activeRunId = run,
                     reconciling = if (c.reconciling) 1L else 0L,
                 )
                 snapshot.messages[c.conversationId]?.forEach { m ->
@@ -276,15 +274,27 @@ class DefaultEventProjector(
 
     /** 会话列表校准（08 §4.2）：upsert 合并，不清表、不碰自学习映射（跨校准保留）；
      *  两跳暂存行按校准卡行 (gatewayId, agentId) 连结（v7 wp-4——新卡首条 run/审批由此即刻有归属）。 */
-    override fun applyConversations(rows: List<ConversationRow>) {
+    override fun applyConversations(rows: List<ConversationRow>, complete: Boolean) {
         db.transaction {
             val previouslyActive = db.hubQueries.selectActiveConversationIds().executeAsList().toSet()
+            if (complete) {
+                // 仅淘汰列表投影。历史消息、游标、发送队列和服务器 session 不随换卡删除。
+                val returned = rows.mapTo(mutableSetOf()) { it.conversationId }
+                db.hubQueries.selectConversations().executeAsList().forEach { cached ->
+                    if (cached.conversationId !in returned) db.hubQueries.deleteConversation(cached.conversationId)
+                }
+            }
             rows.forEach { incoming ->
                 // 列表投影尚未追上终态时只保护运行字段，仍接收新卡、名称和未读数等独立信息。
-                val c = if (incoming.activeRunId != null && (incoming.gatewayId to incoming.activeRunId) in finishedRuns) {
-                    val live = db.hubQueries.selectConversation(incoming.conversationId).executeAsOneOrNull()
-                    incoming.copy(hasActiveRun = live?.hasActiveRun == 1L, activeRunId = live?.activeRunId)
-                } else incoming
+                val stale = incoming.activeRunId != null && (incoming.gatewayId to incoming.activeRunId) in finishedRuns
+                val run = when {
+                    stale || (!complete && incoming.hasActiveRun && incoming.activeRunId == null) ->
+                        db.hubQueries.selectConversation(incoming.conversationId).executeAsOneOrNull()
+                            ?.takeIf { it.hasActiveRun == 1L }?.activeRunId
+                    incoming.hasActiveRun -> incoming.activeRunId
+                    else -> null
+                }?.takeIf { it.isNotBlank() }
+                val c = incoming.copy(hasActiveRun = run != null, activeRunId = run)
                 if (!c.hasActiveRun && c.conversationId in previouslyActive) {
                     // 漏掉终态后，权威校准也要解除排队并清掉残留阶段。已有部分正文留作静态阅读。
                     db.hubQueries.releaseQueuedRows(c.conversationId)
@@ -925,9 +935,11 @@ class DefaultEventProjector(
 
     /** 快照/校准卡行到位后的两跳批量连结（每张卡收编其同 (gatewayId, agentId) 暂存行）。 */
     private fun joinStagedSessionAgents(rows: List<ConversationRow>) {
-        rows.forEach { c ->
-            db.hubQueries.selectSessionAgentsByCard(c.gatewayId, c.agentId).executeAsList().forEach { staged ->
-                db.hubQueries.upsertConvKeyTwoHop(staged.gatewayId, staged.sessionKey, c.conversationId)
+        rows.map { it.gatewayId to it.agentId }.distinct().forEach { (gatewayId, agentId) ->
+            val current = db.hubQueries.selectConversationIdByAgent(gatewayId, agentId).executeAsOneOrNull()
+                ?: return@forEach
+            db.hubQueries.selectSessionAgentsByCard(gatewayId, agentId).executeAsList().forEach { staged ->
+                db.hubQueries.upsertConvKeyTwoHop(staged.gatewayId, staged.sessionKey, current)
             }
         }
     }

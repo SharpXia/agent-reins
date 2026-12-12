@@ -7,6 +7,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlin.concurrent.Volatile
 
@@ -63,7 +64,6 @@ private data class DataSessionCreated(
     val sessionKey: String = "",
     val agentId: String,
     val label: String = "",
-    val hasActiveRun: Boolean = false,
 )
 
 /** v1.1：sessionId 已撤；lifecycleRevision 保留 = 化身更替信号（客户端据此失效本地缓存，05 §3.10）。 */
@@ -77,8 +77,6 @@ private data class DataSessionUpdated(
      *  语义：label="" = 不变更（upsert NULLIF 守卫）；revision=null = 不变更（COALESCE）。 */
     val label: String = "",
     val lifecycleRevision: Long? = null,
-    val hasActiveRun: Boolean,
-    val activeRunIds: JsonElement? = null,
 )
 
 @Serializable
@@ -175,8 +173,8 @@ class ProjectionStats {
  * ① 自发送回执链（message.created 的 idempotencyKey → 命令队列/乐观行携带的 conversationId）；
  * ② 自命令 ack（信封 sessionKey + 队列条目）；③ 两跳归属（v7 wp-4）——session.created/updated
  * 载荷 (sessionKey, agentId) 未映射时暂存 hubSessionAgents，卡片行 (gatewayId, agentId) 到位后
- * 连结写 hubConvKeys（twoHop=1）。**两跳行分域消费**：只供 run 终态（setRun(false)）与
- * approval.requested 的归属面；message.*（时间线/未读）、session.updated 身份（label/hasActiveRun/
+ * 连结写 hubConvKeys（twoHop=1）。**两跳行分域消费**：只供 run 终态通知与
+ * approval.requested 的归属面；message.*（时间线/未读）、session.updated 身份（label/
  * 化身）、run.started 活跃翻转、tool.* 与 run.status 捕获只认自学习行——同 agent 的 channel/TG
  * 会话与任务会话由此不混入主线卡（app 主会话隔离，2026-11-06 聚合轮 allowlist 收口的客户端
  * 对位；ADR-14 不解析键形态，以「学习通道」作隔离边界）。
@@ -203,6 +201,10 @@ class DefaultEventProjector(
 ) : EventProjector {
 
     val stats = ProjectionStats()
+
+    // Hub 的 runs 终态只读。连接期记住最近终态，挡住不同事件 id 的迟到 started/status。
+    // 生命周期随本登录的 projector；重启后的权威基线由快照和列表提供。
+    private val finishedRuns = LinkedHashSet<Pair<String, String>>()
 
     // FLOW-4 债清偿（2026-11-22）：终态转移节流计数（best-effort——投影事件流单协程消费，
     // 计数竞态最坏推迟一次剪枝，无害）。运行期挂点；启动兜底 = DefaultHubClient.start 尾部。
@@ -276,7 +278,18 @@ class DefaultEventProjector(
      *  两跳暂存行按校准卡行 (gatewayId, agentId) 连结（v7 wp-4——新卡首条 run/审批由此即刻有归属）。 */
     override fun applyConversations(rows: List<ConversationRow>) {
         db.transaction {
-            rows.forEach { c ->
+            val previouslyActive = db.hubQueries.selectActiveConversationIds().executeAsList().toSet()
+            rows.forEach { incoming ->
+                // 列表投影尚未追上终态时只保护运行字段，仍接收新卡、名称和未读数等独立信息。
+                val c = if (incoming.activeRunId != null && (incoming.gatewayId to incoming.activeRunId) in finishedRuns) {
+                    val live = db.hubQueries.selectConversation(incoming.conversationId).executeAsOneOrNull()
+                    incoming.copy(hasActiveRun = live?.hasActiveRun == 1L, activeRunId = live?.activeRunId)
+                } else incoming
+                if (!c.hasActiveRun && c.conversationId in previouslyActive) {
+                    // 漏掉终态后，权威校准也要解除排队并清掉残留阶段。已有部分正文留作静态阅读。
+                    db.hubQueries.releaseQueuedRows(c.conversationId)
+                    db.hubQueries.deleteRunStatusByConversation(c.conversationId)
+                }
                 db.hubQueries.upsertConversation(
                     conversationId = c.conversationId,
                     gatewayId = c.gatewayId, // v5（wp-11）：校准行同路径透出
@@ -312,12 +325,12 @@ class DefaultEventProjector(
                 EventEnvelope.MESSAGE_FAILED -> onMessageFailed(envelope)
                 // run.started 只认自学习映射（v7 分域）：两跳归属的他端/channel run 不得翻转卡片
                 // 活跃态（hasActiveRun/activeRunId 是本端 Stop 按钮与活跃标记的权威面）
-                EventEnvelope.RUN_STARTED -> setRun(envelope, true, allowTwoHop = false)
+                EventEnvelope.RUN_STARTED -> setRun(envelope, true)
                 // run 终态允许两跳归属（通知面消费；写面由 setRun 终态守卫保护本地在途 run 状态）
                 EventEnvelope.RUN_COMPLETED,
                 EventEnvelope.RUN_FAILED,
                 EventEnvelope.RUN_ABORTED,
-                -> setRun(envelope, false, allowTwoHop = true)
+                -> setRun(envelope, false)
                 // wp-15 可选项（additive）：run.status = Bridge chat status/aborted 变体的 Run 阶段帧
                 //（06 §3.2 additive 注册）；老服务端不发本类型，缺省走 else 忽略分支语义不变。
                 EventEnvelope.RUN_STATUS -> onRunStatus(envelope)
@@ -372,6 +385,7 @@ class DefaultEventProjector(
         val rowKey =
             if (d.runScoped == true && !envelope.runId.isNullOrEmpty()) "dstream:" + envelope.runId
             else d.messageId
+        if (envelope.runId != null && (envelope.gatewayId to envelope.runId) in finishedRuns) return skip()
         val row = db.hubQueries.selectMessage(rowKey).executeAsOneOrNull()
         if (row == null) {
             // 缺行建 streaming 占位行（v4，wp-5①）：wp-1 探针定档「无锚」——本宿主 Gateway 的
@@ -580,26 +594,30 @@ class DefaultEventProjector(
 
     /**
      * run.* 事件：hasActiveRun 翻转 + 当前活跃 runId 捕获/清空（wp-8 Stop 按钮取值）。
-     * v7 分域：run.started 只走自学习映射（[allowTwoHop]=false 调用）；终态允许两跳归属
-     * （通知面消费；写面由下方终态守卫保护本端在途 run 状态）。
+     * run.started 只走自学习映射；终态按网关和运行 ID 精确回收。两跳归属只供通知。
      */
-    private fun setRun(envelope: EventEnvelope, active: Boolean, allowTwoHop: Boolean) {
-        val convId = resolveConversation(envelope, null, allowTwoHop) ?: return
+    private fun setRun(envelope: EventEnvelope, active: Boolean) {
         // v4（wp-5③）：捕获当前活跃 runId（wp-8 Stop 按钮 → REST #11 run.cancel 路径参数必带
         // runId，hub-api-v1.yaml:500-511）。信封 run 域必带 runId（06 §2.2）；防御性再读
         // data.runId（与 Hub 引擎 applyRun 同序）。终态一律置 NULL——hasActiveRun=0 的写路径
         // 不残留死 runId。
-        val runId = envelope.runId ?: dataRunId(envelope)
-        if (!active) {
-            // v7 wp-4 终态守卫：两跳归属的终态（同 agent 其它会话的他端/channel run）与乱序旧终态
-            // 不得清掉卡片正在跟踪的活跃 run——activeRunId 与本终态 runId 不一致时只清本 run 的
-            // 阶段帧，不翻转 hasActiveRun/activeRunId、不清流式行（防误杀本地在途 run 的 Stop 面
-            // 与流式气泡）。
-            val existing = db.hubQueries.selectConversation(convId).executeAsOneOrNull()
-            if (existing != null && existing.activeRunId != null && existing.activeRunId != runId) {
-                runId?.let { db.hubQueries.deleteRunStatusByRunId(envelope.gatewayId, it) }
-                return
-            }
+        val runId = envelope.runId?.takeIf { it.isNotBlank() } ?: dataRunId(envelope) ?: return skip()
+        val key = envelope.gatewayId to runId
+        val convId = if (active) {
+            if (key in finishedRuns) return
+            resolveConversation(envelope, null, allowTwoHop = false) ?: return
+        } else {
+            finishedRuns.add(key)
+            if (finishedRuns.size > 512) finishedRuns.remove(finishedRuns.first())
+            // 子任务阶段可展示在主卡，终态却可能没有该子任务的会话映射。
+            db.hubQueries.deleteRunStatusByRunId(envelope.gatewayId, runId)
+            // 快照先于映射、同 agent 多主会话时，精确 run 键优先于两跳猜测。
+            // 未命中时只允许自学习键关闭旧服务端未带 runId 的活跃行。
+            db.hubQueries.selectConversationByActiveRun(envelope.gatewayId, runId).executeAsOneOrNull()
+                ?: resolveConversation(envelope, null, allowTwoHop = false)?.takeIf { id ->
+                    val row = db.hubQueries.selectConversation(id).executeAsOneOrNull()
+                    row?.hasActiveRun == 1L && row.activeRunId == null
+                } ?: return
         }
         db.hubQueries.setConversationActiveRun(
             hasActiveRun = if (active) 1L else 0L,
@@ -609,26 +627,19 @@ class DefaultEventProjector(
         if (!active) {
             // #3（2026-11-08）：排队释放——run 终态（hasActiveRun 1→0）= 阻塞 run 结束，
             // 该会话全部 queued 用户行（发送时 run 活跃而置 queued 的行，DefaultCommandClient
-            // 乐观行落库口径）翻 delivered。消息级排队态的单一释放点：促发回执（promote）、
+            // 乐观行落库口径）翻 delivered。促发回执（promote）、
             // ack（setMessageUiStateDeliveredByIdem）均不提前翻排队行。
             db.hubQueries.releaseQueuedRows(convId)
-        }
-        if (!active) {
             // run 终态清除（v4）：失败/中止 run 无 message 终态事件可收敛其占位行（异锚身份），
             // 活跃 run 结束即清会话全部流式行——正常完成时占位行已被 created 清除，此处兜底
             // 防幽灵流式气泡；单活跃 run 模型下终态时刻不存在合法在途流。
             db.hubQueries.deleteStreamingRows(convId)
-            // wp-15（v6）：run 终态连带清该 run 的阶段帧——终态后无在途阶段语义，
-            // 「工作过程」披露条不再显示过期 phase。
-            (envelope.runId ?: dataRunId(envelope))?.let {
-                db.hubQueries.deleteRunStatusByRunId(envelope.gatewayId, it)
-            }
         }
     }
 
     /** run 域载荷 runId 兜底（信封缺省时；与 Hub 引擎 applyRun 的取序一致）。 */
     private fun dataRunId(envelope: EventEnvelope): String? =
-        runCatching { envelope.data.jsonObject["runId"]?.toString()?.trim('"')?.takeIf { it.isNotEmpty() } }.getOrNull()
+        ((envelope.data as? JsonObject)?.get("runId") as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
 
     // ── tool / run.status 域（wp-15 v6：本地捕获，已知丢失面 06 §10.2——不补发不承诺完整） ──
 
@@ -675,6 +686,7 @@ class DefaultEventProjector(
     private fun onRunStatus(envelope: EventEnvelope) {
         val d = decode(DataRunStatus.serializer(), envelope.data) ?: return skip()
         val runId = envelope.runId ?: dataRunId(envelope) ?: return skip()
+        if ((envelope.gatewayId to runId) in finishedRuns) return
         val convId = resolveConversation(envelope, null, allowTwoHop = false, workActivityFallback = true)
         db.hubQueries.upsertRunStatus(
             gatewayId = envelope.gatewayId,
@@ -731,7 +743,7 @@ class DefaultEventProjector(
 
     private fun onSessionUpdated(envelope: EventEnvelope) {
         val d = decode(DataSessionUpdated.serializer(), envelope.data) ?: return skip()
-        // 身份更新只认自学习映射（v7 分域）：channel/任务会话的 label/hasActiveRun/化身不得写入
+        // 身份更新只认自学习映射（v7 分域）：channel/任务会话的 label/化身不得写入
         // 主线卡。未映射 → 暂存 + 尝试连结（两跳行只供 run 终态/审批归属面，身份更新仍 skip）。
         val convId = resolveConversation(envelope, null, allowTwoHop = false)
         if (convId == null) {
@@ -752,9 +764,10 @@ class DefaultEventProjector(
             db.hubQueries.deleteToolEventsByConversation(convId)
             db.hubQueries.deleteRunStatusByConversation(convId)
         }
+        // 与 Hub applySessionUpsert 同口径：roster 是瞬时采样，指令可能只有 true 没有
+        // 对应 run，重连时 false 也可能早于真正的终态。仅 run 生命周期及快照/校准写运行态。
         db.hubQueries.updateConversationIdentity(
             label = d.label,
-            hasActiveRun = if (d.hasActiveRun) 1L else 0L,
             revision = d.lifecycleRevision,
             conversationId = convId,
         )

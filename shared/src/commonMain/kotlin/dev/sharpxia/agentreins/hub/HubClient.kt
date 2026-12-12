@@ -201,7 +201,15 @@ data class UiRunPhase(
 data class UiWorkActivity(
     val tools: List<UiToolActivity>,
     val phases: List<UiRunPhase>,
-)
+) {
+    /** 阶段帧可能跨重连保留，也可能来自子任务。只能细分同一网关当前 run 的状态。 */
+    fun isThinkingFor(conversation: UiConversation?): Boolean {
+        if (conversation?.hasActiveRun != true || conversation.activeRunId.isNullOrBlank()) return false
+        return phases.lastOrNull {
+            it.gatewayId == conversation.gatewayId && it.runId == conversation.activeRunId
+        }?.phase == "thinking"
+    }
+}
 
 /**
  * UI 网关行（wp-11）：快照 gateways（wp-2 填充，形状 reader_pg.go Gateways）+ gateway.online/offline

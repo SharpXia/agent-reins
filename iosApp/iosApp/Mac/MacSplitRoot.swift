@@ -281,17 +281,15 @@ struct MacSplitRoot: View {
     /// 三钮，trailing 项都在唯独 principal 被吞）——iOS 的标题态载体在 Mac 树不存在。窗口
     /// title 文本（navigationTitle）是 Mac 上唯一稳定标题位，据此把「思考中/处理中」拼进
     /// 标题文本（name · 思考中…，AnimatedEllipsis 动画无法进 title 文本，静态字承担状态）。
-    /// 判据与 iOS principal 同源：agentBusy = isThinkingNow ∨ liveSelected.hasActiveRun，
+    /// 判据与 iOS principal 同源：由 HubStore.runLabel 统一裁决，
     /// thinkingIndicator 显示偏好同门。liveSelected/conversations 变化即重算（切会话/run
     /// 翻转窗口标题即时跟随）。
     private var windowTitle: String {
         guard hub.selectedTab != 1, let c = hub.selected else { return "AgentReins" }
-        var name = c.label.isEmpty ? c.agentId : c.agentId
+        let live = hub.liveSelected ?? c
+        var name = live.label.isEmpty ? live.agentId : live.label
         if name.isEmpty { name = "AgentReins" }
-        if hub.thinkingIndicator {
-            let busy = hub.isThinkingNow || hub.liveSelected?.hasActiveRun == true
-            if busy { name += hub.isThinkingNow ? " · 思考中…" : " · 处理中…" }
-        }
+        if let status = hub.runLabel { name += " · \(status)…" }
         return name
     }
 }

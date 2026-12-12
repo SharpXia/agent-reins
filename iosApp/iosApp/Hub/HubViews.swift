@@ -614,7 +614,7 @@ struct HubConversationRow: View {
             )
             .overlay(alignment: .topTrailing) {
                 if c.unread > 0 {
-                    Text("\(c.unread)")
+                    Text(c.unread > 99 ? "99+" : "\(c.unread)")
                         .font(.caption2.bold())
                         .padding(.horizontal, 6).padding(.vertical, 2)
                         // 2026-11-22 状态色收口轮令牌沿用：infoText 实底 + paper 字（4.94/6.64:1）
@@ -631,6 +631,12 @@ struct HubConversationRow: View {
                     Text(title)
                         .fontWeight(.semibold).lineLimit(1)
                         .foregroundStyle(titleStyle)
+                    if c.hasActiveRun && hub.thinkingIndicator {
+                        Text("处理中")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(ink.accent)
+                            .fixedSize()
+                    }
                     if c.reconciling {
                         Text("对账中").font(.caption2)
                             .foregroundStyle(mutedStyle)
@@ -685,7 +691,7 @@ struct HubConversationRow: View {
 /// onScrollPhaseChange 区分用户上翻与内容增长）；空内容 streaming 行呈 typing 三点脉冲；
 /// 流式正文 typewriter 渐进揭示；消息列表写入侧经 HubStore 75ms 合帧。
 /// 消息操作与控制（wp-8）：活跃 run 期间 composer 常驻 Stop（grokbot 式，替代发送键），
-/// activeRunId 缺失（映射未学习）降级「结束中」提示态；消息行长按菜单（拷贝全文/失败行重发）。
+/// activeRunId 缺失（映射未学习）保留发送键；消息行长按菜单（拷贝全文/失败行重发）。
 /// 工具审批（wp-9）：归属本会话的 pending 审批卡内嵌于时间线上方，批准/拒绝走幂等队列。
 struct HubChatView: View {
     @State private var hub = HubStore.shared
@@ -906,17 +912,10 @@ struct HubChatView: View {
             argName: "level")
     }
 
-    /// wp-8②：Stop 可执行 = 活跃 run 且 activeRunId 已习得（wp-5 v4 投影）。映射未学习场景
-    /// （activeRunId 为 null——DefaultEventProjector.setRun 在 resolveConversation 失败时直接
-    /// return，不落库）置灰为「结束中」提示态，不假设 runId 恒有值、不误触。
+    /// 切换页面的过渡帧只展示当前页自身的状态。
     private var canCancelRun: Bool { !(liveConv?.activeRunId ?? "").isEmpty }
-
-    /// #3（2026-11-08 UX 轮，用户改版）：标题栏进行中态——thinking 帧在途呈「思考中」，
-    /// 其余活跃 run 呈「处理中」。数据链：workActivity 阶段帧（hub.isThinkingNow，wp-15
-    /// 数据面）+ 会话实时行 hasActiveRun（wp-8②）。时间线空正文流式占位行随之撤显示
-    ///（HubMessageRow 早退分支），进行中信号收敛到标题一处。
-    private var agentBusy: Bool {
-        hub.isThinkingNow || isRunActive
+    private var runLabel: String? {
+        hub.selected?.conversationId == conv.conversationId ? hub.runLabel : nil
     }
 
     /// 角色系统批次4：本会话挂起的工具审批（wp-9 零新状态，与 :822 审批卡同谓词）。
@@ -1128,7 +1127,7 @@ struct HubChatView: View {
     private var timeline: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 10) {
+                LazyVStack(alignment: .leading, spacing: 16) {
                     // wp-12：历史翻页入口（顶部常驻行）——按钮态由 HubStore 状态机驱动
                     //（canLoadEarlier 乐观判定 + 首翻后服务端 hasMore 接管；翻到头锁存隐藏，
                     // 换「已到最早消息」收尾条）；在途呈进度态，防并发翻页（限流 60 次/分/设备）。
@@ -1369,12 +1368,15 @@ struct HubChatView: View {
         }
     }
 
-    /// wp-12：时间线空态占位（桌面 ConversationScreen「暂无消息」同型：居中主行 + 灰色副行，
-    /// 文案逐字同源）——空态纪律对齐 iOS 会话列表（ContentUnavailableView 同族）。打开瞬态
-    /// 与真空会话同呈现，不虚构内容；首批快照落地即被 timeline 替换。
+    /// 空会话给出发送入口提示；正在运行时显示等待回复。
     private var timelineEmptyState: some View {
-        ContentUnavailableView("暂无消息", systemImage: "bubble.left",
-                               description: Text("发送第一条消息开始（历史随快照与事件流回填）"))
+        ContentUnavailableView {
+            Label(isRunActive ? "等待回复" : "开始对话", systemImage: "bubble.left")
+        } description: {
+            if !isRunActive && !hub.loadingEarlier && !hub.canLoadEarlier {
+                Text("发送消息或添加图片")
+            }
+        }
     }
 
     var body: some View {
@@ -1395,7 +1397,7 @@ struct HubChatView: View {
                     if hub.loadingEarlier {
                         HStack(spacing: 6) {
                             ProgressView().controlSize(.small)
-                            Text("正在回灌历史…").font(.caption).foregroundStyle(.secondary)
+                            Text("正在加载历史消息…").font(.caption).foregroundStyle(.secondary)
                         }
                     } else if hub.canLoadEarlier {
                         Button {
@@ -1456,10 +1458,9 @@ struct HubChatView: View {
                 .foregroundStyle(ink.dangerText)
                 .padding(.horizontal, 12).padding(.top, 4)
             }
-            Divider()
             // #2'（2026-11-07 二轮）：原「运行中发送将排队」composer 提示移除——排队语义
             // 上移为发送消息自身的「排队中」状态徽标（信息在消息现场，不再占 composer 行）。
-            HStack(spacing: 10) {
+            HStack(spacing: 6) {
                 // UxPlan item8（评审修正③收口）：Mac 粘贴图片入口——onPasteCommand 在
                 // Catalyst 不可用（编译门禁实证），Cmd+V 图片收口为 PasteButton：系统托管
                 // 剪贴板读取与启停（无权限横幅噪声），非图内容（纯文本）忽略不建槽。
@@ -1518,6 +1519,10 @@ struct HubChatView: View {
                     // 恒可用、统一挂法）。
                     #if targetEnvironment(macCatalyst)
                         .inkIconButtonFace(iconFont: .title3, diameter: 32)
+                    #else
+                        .foregroundStyle(ink.ink)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                     #endif
                 }
                 // 2026-11-21 观感整治轮：全平台 .buttonStyle(.plain) 灭 Catalyst 默认 bezel
@@ -1589,19 +1594,24 @@ struct HubChatView: View {
                         // 起点叠字；提交/取消组合后 coordinator 回报 false 自然恢复。
                         if draftText.isEmpty && !composerMarkedTextActive {
                             Text("发消息…")
-                                .foregroundStyle(Color(uiColor: .placeholderText))
+                                .foregroundStyle(ink.textSecondary)
                                 .allowsHitTesting(false) // 占位不拦点按，点透文本视图获焦
                         }
                     }
                     #else
-                    TextField("发消息…", text: draftBinding, axis: .vertical)
+                    TextField("发消息…", text: draftBinding, prompt: Text("发消息…").foregroundColor(ink.textSecondary), axis: .vertical)
                         .focused($composerFocused) // 批次4：输入聚焦下视（角色 gaze 后三路之一）
                         .lineLimit(1...4)
                     #endif
                 }
                 .modifier(keyHandlers)
-                .padding(8)
-                    .background(RoundedRectangle(cornerRadius: 18).fill(ink.surfaceTertiary))
+                .padding(.horizontal, 14).padding(.vertical, 10)
+                    .background(RoundedRectangle(cornerRadius: 21, style: .continuous).fill(ink.isDark ? ink.elevated : ink.surfaceTertiary))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 21, style: .continuous)
+                            .strokeBorder(ink.borderSecondary)
+                            .allowsHitTesting(false)
+                    }
                     // #21：草稿以 "/" 起手时按需拉取动态命令目录（TTL 5 分钟缓存 + 在途去重
                     // 在 HubStore.fetchCommandsIfNeeded；其余输入空转零网络）。观察源 = store
                     // 草稿文本（可存活层），行为与旧视图 @State 同型。
@@ -1617,16 +1627,8 @@ struct HubChatView: View {
                     Button {
                         hub.stopRun()
                     } label: {
-                        // 走查④：字形弃 .circle.fill 改裸 stop（与 photo/回底/角标统一「裸
-                        // 字形+面」语言，消灭盘中盘）；面挂 label 内（isEnabled 环境可达，
-                        // 走查⑤口径，本键恒可用）。
-                        Image(systemName: "stop").font(.title2)
-                        #if targetEnvironment(macCatalyst)
-                            .inkIconButtonFace(iconFont: .title2, diameter: 34)
-                        #endif
+                        ComposerActionIcon(stopping: true)
                     }
-                    // 2026-11-21 观感整治轮：.plain 灭 bezel（同 photo 键注）；Catalyst 挂
-                    // 统一圆钮面，iOS 零面变化（走查核）。
                     .buttonStyle(.plain)
                     .accessibilityLabel("停止生成")
                     // UxPlan item3：⌘. 停止生成（macOS 惯例的中止键），仅 Catalyst。
@@ -1634,15 +1636,7 @@ struct HubChatView: View {
                     .keyboardShortcut(".", modifiers: .command)
                     #endif
                 } else {
-                    // #3 修复轮（2026-11-08）：防死锁——run 活跃但 activeRunId 缺失（映射未学习/
-                    // 服务端聚合分叉）时**不再让禁用态 Stop 独占键位**：发送键照常可用（发送照常
-                    // 走排队语义），旁挂「结束中」弱提示说明 run 在途。此前禁用 Stop 独占 +
-                    // 发送键被替换 = 服务端聚合一旦卡 true 用户既不能发也不能停（真机实测：
-                    // roster 瞬态信号把会话活跃 run 卡死后 composer 整体锁死）。
-                    // v1.3 发送链：发送 = HubStore.sendComposerDraft（逐槽补传 → 一条消息发出，
-                    // 文本与全部 pending 图同发；纯文本走 hub.send v1.1 同形通道）。发送在途 =
-                    // loading 态占键位 + 防重复点击（验收③）；成功回调清 picker 选中态，
-                    // pending 区/文本清空由 store 承担。
+                    // 无可取消的 runId 时保留发送入口。缺 ID 不代表任务正在结束。
                     if hub.sendingDraftFor.contains(conv.conversationId) {
                         ProgressView()
                             .frame(width: 28, height: 28)
@@ -1651,19 +1645,11 @@ struct HubChatView: View {
                         Button {
                             sendDraft()
                         } label: {
-                            // 走查④：字形弃 .circle.fill 改裸 arrow.up（与 photo/stop/回底
-                            // 统一「裸字形+面」语言）；面挂 label 内——.disabled 的 isEnabled
-                            // 环境传播到面，禁用态显式 onControlFaceMuted+0.4（走查⑤：
-                            // .plain 不保证系统淡出，小钮可辨识度自担）。
-                            Image(systemName: "arrow.up").font(.title2)
-                            #if targetEnvironment(macCatalyst)
-                                .inkIconButtonFace(iconFont: .title2, diameter: 34)
-                            #endif
+                            ComposerActionIcon(stopping: false)
                         }
                         .disabled(!draftHasContent)
-                        // 2026-11-21 观感整治轮：.plain 灭 bezel（同 photo 键注）；Catalyst 挂
-                        // 统一圆钮面，iOS 零面变化（走查核）。
                         .buttonStyle(.plain)
+                        .accessibilityLabel("发送消息")
                         // UxPlan item3：⌘Return 发送。2026-11-22 键位通道修复轮注记：2026-11-21
                         // 注「onKeyPress .handled 可吞默认换行、旧 NSTextView 结论过时」在
                         // Catalyst 实为误判——.onKeyPress 对 multiline TextField 的 .return
@@ -1677,11 +1663,6 @@ struct HubChatView: View {
                         #if targetEnvironment(macCatalyst)
                         .keyboardShortcut(.return, modifiers: .command)
                         #endif
-                    }
-                    if isRunActive && !canCancelRun {
-                        Text("结束中")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
                     }
                 }
             }
@@ -1725,7 +1706,7 @@ struct HubChatView: View {
         }
         .toolbar {
             // #3（2026-11-08 UX 轮，用户改版）：进行中信号移至标题——标题旁小字 + 动画
-            // 省略号（思考中/处理中，见 agentBusy）。principal 自定义标题项替代
+            // 省略号（思考中/处理中，见 runLabel）。principal 自定义标题项替代
             // navigationTitle（inline 模式下居中渲染，动画不劫持返回手势）。
             ToolbarItem(placement: .principal) {
                 HStack(spacing: 5) {
@@ -1733,7 +1714,7 @@ struct HubChatView: View {
                     // 细分只在聊天页（hub.isThinkingNow，wp-15 数据面）；ERROR 聊天页全覆盖
                     //（末条消息 failed）；DONE 瞬时窗见 onChange。onContinuousHover 仅
                     // Catalyst/Mac 出指针（触摸设备无 hover，自然只走聚焦下视/下瞥/对焦眨眼
-                    // 后三路）；「思考中/处理中」文字 + AnimatedEllipsis 保留为读屏锚。
+                    // 后三路）；「思考中/处理中」文字 + RunStatusLabel 保留为读屏锚。
                     BotCharacterView(
                         seed: botSeedFor(conv.conversationId),
                         state: botStateFor(
@@ -1756,14 +1737,12 @@ struct HubChatView: View {
                     .contentShape(Rectangle())
                     .onTapGesture { avatarSheetPresented = true }
                     .accessibilityHidden(true) // 读屏锚=文字（accessibilityLabel 见下）
-                    Text(title(conv))
+                    Text(title(liveConv ?? conv))
                         .fontWeight(.semibold)
                         .lineLimit(1)
-                    if agentBusy && hub.thinkingIndicator {
-                        Text(hub.isThinkingNow ? "思考中" : "处理中")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                        AnimatedEllipsis()
+                    if let runLabel {
+                        RunStatusLabel(text: runLabel)
+                            .layoutPriority(1)
                     }
                 }
                 // 注视：指针在标题区移动时眼睛看向指针方向（换算函数 botGazeToward 内含
@@ -1779,9 +1758,7 @@ struct HubChatView: View {
                     }
                 }
                 .accessibilityElement(children: .combine)
-                .accessibilityLabel(agentBusy && hub.thinkingIndicator
-                    ? "\(title(conv))，\(hub.isThinkingNow ? "正在思考" : "正在处理")"
-                    : title(conv))
+                .accessibilityLabel(title(liveConv ?? conv) + (runLabel.map { "，" + $0 } ?? ""))
             }
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
@@ -1805,7 +1782,7 @@ struct HubChatView: View {
                     } label: {
                         Label(compacting ? "压缩中…" : "压缩上下文", systemImage: "rectangle.compress.vertical")
                     }
-                    .disabled(compacting || conv.hasActiveRun)
+                    .disabled(compacting || isRunActive)
                     Button(role: .destructive) {
                         deletingConversation = true
                     } label: {
@@ -3387,28 +3364,15 @@ private final class ScrollProbeBox {
                             #endif
                         }
                     }
-                    .padding(.horizontal, 12).padding(.vertical, 8)
-                    .background(
-                        Group {
-                            if m.role == "assistant" && cardHit != nil && m.state == "final" && !m.content.isEmpty {
-                                // 交互卡行：卡自带底色边框，不再套消息气泡底
-                                Color.clear
-                            } else if m.content.isEmpty && !m.attachments.isEmpty {
-                                // v1.2.0 多模态：纯附件行（空正文 + 附件）——文本段为空，不套
-                                // 空气泡壳（媒体由下方 attachmentsRow 直陈，防「空壳+图」双底）
-                                Color.clear
-                            } else {
-                                RoundedRectangle(cornerRadius: 16)
-                                    // 用户气泡面=专用令牌（2026-11-30 深色可读性轮）：原
-                                    // Color.accentColor.opacity(0.24) 是 accent 劫持字面量
-                                    //（铁律①/④）——深色解出近白 @24% ≈0x525252 灰底 + 正文色
-                                    // 缺失黑字 = 2.2:1 不可读（探针+实抓像素双实锤）。现取
-                                    // userBubbleFace（=selectionFill 同族，用户点名参考会话栏），
-                                    // 正文 ink 显式对（SelectableBodyText.assembled 传 ink）。
-                                    .fill(m.role == "user" ? ink.userBubbleFace : ink.surfaceTertiary)
-                            }
+                    .padding(.horizontal, m.role == "user" ? 14 : 0)
+                    .padding(.vertical, m.role == "user" ? 10 : 0)
+                    .background {
+                        // 助手正文与富内容在纸面排版，用户文本保留气泡；纯图没有空壳。
+                        if m.role == "user" && (!m.content.isEmpty || m.attachments.isEmpty) {
+                            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                .fill(ink.userBubbleFace)
                         }
-                    )
+                    }
                     // v1.2.0 多模态：行级媒体附件（user 行 = 上传引用回显，source=hub 走 #24
                     // Bearer 自定义 loader；assistant 行 = Bridge 规范化的外发产物引用，
                     // source=external）。纯图消息（空正文+附件）由此渲染，不再落占位文本。
@@ -3507,7 +3471,7 @@ private final class ScrollProbeBox {
                 .onChange(of: bubbleActive) { _, active in
                     if !active, pendingLink != nil { pendingLink = nil }
                 }
-                if m.role != "user" { Spacer(minLength: 40) }
+                if m.role != "user" { Spacer(minLength: 8) }
             }
         }
     }
@@ -3534,8 +3498,8 @@ private final class ScrollProbeBox {
         let t = formatMessageTimeISO(m.ts)
         if !t.isEmpty {
             Text(t)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(ink.textSecondary)
         } else {
             Color.clear
                 .frame(minWidth: 120, minHeight: 16)
@@ -4934,23 +4898,48 @@ struct GatewaysView: View {
     }
 }
 
-/// #3（2026-11-08 UX 轮）：标题栏进行中态的动画省略号——"." / ".." / "..." 循环步进。
-/// TimelineView 定步驱动而非 repeatForever 动画（重渲不丢相位，LazyVStack 行物化/整列表
-/// 重渲零影响）；minWidth 锁宽防步进抖动把标题文本推来推去。
-private struct AnimatedEllipsis: View {
-    var color: Color = .secondary
-
-    /// 单步时长：三点循环一圈 ≈1.2s。
-    private static let step: Double = 0.4
+/// 固定点阵宽度，避免状态变化挤动标题。减少动态效果时仅显示静态圆点。
+private struct RunStatusLabel: View {
+    let text: String
+    @Environment(\.inkColors) private var ink
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: Self.step)) { context in
-            let n = Int(context.date.timeIntervalSinceReferenceDate / Self.step) % 3 + 1
-            Text(String(repeating: ".", count: n))
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(color)
-                .frame(minWidth: 14, alignment: .leading)
+        HStack(spacing: 5) {
+            if reduceMotion {
+                Circle().frame(width: 5, height: 5)
+            } else {
+                TimelineView(.periodic(from: .now, by: 0.4)) { tick in
+                    let step = Int(tick.date.timeIntervalSinceReferenceDate / 0.4) % 3
+                    HStack(spacing: 2) {
+                        ForEach(0..<3) { index in
+                            Circle().frame(width: 3, height: 3).opacity(index == step ? 1 : 0.4)
+                        }
+                    }
+                }
+            }
+            Text(text).font(.caption.weight(.medium))
         }
+        .fixedSize()
+        .foregroundStyle(ink.accent)
+        .padding(.horizontal, 8).padding(.vertical, 4)
+        .background(ink.infoSubtle, in: Capsule())
+    }
+}
+
+private struct ComposerActionIcon: View {
+    let stopping: Bool
+    @Environment(\.inkColors) private var ink
+    @Environment(\.isEnabled) private var enabled
+
+    var body: some View {
+        Image(systemName: stopping ? "stop.fill" : "arrow.up")
+            .font(stopping ? .subheadline : .headline.weight(.bold))
+            .foregroundStyle(enabled ? ink.paper : ink.textSecondary)
+            .frame(width: 36, height: 36)
+            .background(enabled ? ink.ink : ink.selectionFill, in: Circle())
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
     }
 }
 

@@ -724,6 +724,200 @@ class HubSyncFixtureTest {
         scheduler.stop()
     }
 
+    @Test
+    fun rosterHintsCannotStartOrStopRuns() {
+        val db = newDb()
+        val p = DefaultEventProjector(db)
+        p.applySnapshot(fixtureSnapshot())
+        db.hubQueries.upsertConvKey(GW, SK, CONV)
+        fun row() = db.hubQueries.selectConversation(CONV).executeAsOne()
+        fun roster(busy: Boolean, revision: Long) = p.applyEvent(ev("s$revision", EventEnvelope.SESSION_UPDATED,
+            data = buildJsonObject {
+                put("agentId", "main"); put("hasActiveRun", busy)
+                put("label", "status-probe-20261212"); put("lifecycleRevision", revision)
+            }))
+        roster(true, 1)
+        assertEquals(0L, row().hasActiveRun)
+        assertEquals("status-probe-20261212", row().label)
+        p.applyEvent(ev("start", EventEnvelope.RUN_STARTED, data = buildJsonObject {}, runId = "r"))
+        roster(false, 1)
+        assertEquals("r", row().activeRunId)
+        assertEquals(1L, row().hasActiveRun)
+        roster(true, 2)
+        assertEquals(0L, row().hasActiveRun)
+        assertNull(row().activeRunId)
+    }
+
+    @Test
+    fun lateCalibrationCannotResurrectCompletedRunOrEraseNewRun() = runTest {
+        val db = newDb()
+        val p = DefaultEventProjector(db)
+        val snapshot = fixtureSnapshot()
+        p.applySnapshot(snapshot)
+        db.hubQueries.upsertConvKey(GW, SK, CONV)
+        lateinit var engine: DefaultSyncEngine
+        var nextEvent: EventEnvelope? = null
+        var stale = snapshot.conversations.single()
+        val api = object : StubHubApi() {
+            override suspend fun conversations(limit: Int?, cursor: String?): ConversationsPage {
+                nextEvent?.let { engine.onEventArrived(it) }
+                nextEvent = null
+                return ConversationsPage(listOf(stale))
+            }
+        }
+        engine = DefaultSyncEngine(api, StubAuth(), p, DbEventCursorStore(db))
+        nextEvent = ev("a", EventEnvelope.RUN_STARTED, data = buildJsonObject {}, runId = "r")
+        engine.calibrateConversations()
+        assertEquals("r", db.hubQueries.selectConversation(CONV).executeAsOne().activeRunId)
+        stale = stale.copy(hasActiveRun = true, activeRunId = "r")
+        nextEvent = ev("b", EventEnvelope.RUN_COMPLETED, data = buildJsonObject {}, runId = "r")
+        engine.calibrateConversations()
+        assertEquals(0L, db.hubQueries.selectConversation(CONV).executeAsOne().hasActiveRun)
+    }
+
+    @Test
+    fun coldStartTerminalAndLateFramesRespectGatewayAndRun() {
+        val db = newDb()
+        val p = DefaultEventProjector(db)
+        val snapshot = fixtureSnapshot()
+        val active = snapshot.conversations.single().copy(hasActiveRun = true, activeRunId = "r")
+        p.applySnapshot(snapshot.copy(conversations = listOf(active)))
+        fun row() = db.hubQueries.selectConversation(CONV).executeAsOne()
+        val end = ev("a", EventEnvelope.RUN_ABORTED, runId = "r", data = buildJsonObject {})
+        p.applyEvent(end.copy(gatewayId = "other"))
+        assertEquals("r", row().activeRunId)
+        // 快照中有 runId，但本机尚未发送过消息，没有 sessionKey 映射。
+        p.applyEvent(end)
+        assertEquals(0L, row().hasActiveRun)
+        db.hubQueries.upsertConvKey(GW, SK, CONV)
+        p.applyEvent(end.copy(id = "b", type = EventEnvelope.RUN_STARTED, runId = "new"))
+        p.applyEvent(end.copy(id = "c", type = EventEnvelope.RUN_STARTED))
+        p.applyEvent(end.copy(id = "d", type = EventEnvelope.RUN_STATUS, data = buildJsonObject { put("phase", "thinking") }))
+        p.applyEvent(end.copy(id = "e", type = EventEnvelope.RUN_FAILED))
+        p.applyConversations(listOf(active))
+        assertEquals("new", row().activeRunId)
+        assertTrue(db.hubQueries.selectRunStatusByConversation(CONV).executeAsList().isEmpty())
+    }
+
+    @Test
+    fun thinkingRequiresTheExactActiveRun() {
+        val live = UiConversation(CONV, GW, "status-probe-20261212", "main", "", 0L, T0, 0, true, false, "current")
+        val current = UiRunPhase(GW, "current", "thinking", null, T0)
+        val other = listOf(current.copy(gatewayId = "elsewhere"), current.copy(runId = "old"))
+        val activity = UiWorkActivity(emptyList(), listOf(current) + other.map { it.copy(phase = "waiting") })
+        assertTrue(activity.isThinkingFor(live))
+        assertTrue(!UiWorkActivity(emptyList(), other).isThinkingFor(live))
+        assertTrue(!activity.isThinkingFor(live.copy(hasActiveRun = false)))
+        assertTrue(!activity.isThinkingFor(live.copy(activeRunId = null)))
+        assertTrue(!activity.isThinkingFor(null))
+    }
+
+    @Test
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    fun liveRunEdgesCoalesceAndRecoverUnmappedConversation() = runTest {
+        val db = newDb()
+        val snapshot = fixtureSnapshot()
+        val cursors = DbEventCursorStore(db)
+        var requests = 0
+        val api = object : StubHubApi(snapshot = snapshot) {
+            override suspend fun conversations(limit: Int?, cursor: String?): ConversationsPage {
+                requests++
+                return ConversationsPage(listOf(snapshot.conversations.single().copy(hasActiveRun = true, activeRunId = "r")))
+            }
+        }
+        val engine = DefaultSyncEngine(api, StubAuth(), DefaultEventProjector(db), cursors)
+        val ws = PhaseFakeWs()
+        val scheduler = DefaultSyncScheduler(backgroundScope, engine, ws, cursors)
+        scheduler.start()
+        testScheduler.runCurrent()
+        fun emit(id: String, type: String, run: String) {
+            ws.emit(HubServerFrame.Event(ev("z$id", type, data = buildJsonObject {}, runId = run)))
+        }
+        emit("1", EventEnvelope.RUN_STARTED, "r")
+        emit("2", EventEnvelope.RUN_COMPLETED, "other")
+        emit("3", EventEnvelope.RUN_STATUS, "r")
+        testScheduler.advanceTimeBy(1_001)
+        assertEquals(1, requests)
+        assertEquals("r", db.hubQueries.selectConversation(CONV).executeAsOne().activeRunId)
+        emit("4", EventEnvelope.RUN_FAILED, "r")
+        testScheduler.runCurrent()
+        assertNull(db.hubQueries.selectConversation(CONV).executeAsOne().activeRunId)
+        scheduler.stop()
+        testScheduler.advanceTimeBy(1_001)
+        assertEquals(1, requests, "断连取消待执行的列表请求")
+    }
+
+    @Test
+    fun idleCalibrationReleasesBlockedMessagesAndPhases() {
+        val db = newDb()
+        val p = DefaultEventProjector(db)
+        val snapshot = fixtureSnapshot()
+        p.applySnapshot(snapshot)
+        db.hubQueries.upsertConvKey(GW, SK, CONV)
+        p.applyEvent(ev("a", EventEnvelope.RUN_STARTED, data = buildJsonObject {}, runId = "r"))
+        p.applyEvent(ev("b", EventEnvelope.RUN_STATUS, data = buildJsonObject { put("phase", "thinking") }, runId = "r"))
+        db.hubQueries.upsertMessage(
+            messageId = "msg", conversationId = CONV, seq = 3, role = "user", content = "hello",
+            state = "final", uiState = "queued", commandId = null, idempotencyKey = "key",
+            ts = T0, reason = null, attachments = null,
+        )
+        p.applyConversations(snapshot.conversations)
+        assertEquals("delivered", db.hubQueries.selectMessage("msg").executeAsOne().uiState)
+        assertTrue(db.hubQueries.selectRunStatusByConversation(CONV).executeAsList().isEmpty())
+    }
+
+    @Test
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    fun steadyTrafficDoesNotStarveCalibration() = runTest {
+        val db = newDb()
+        val snapshot = fixtureSnapshot()
+        val cursors = DbEventCursorStore(db)
+        var requests = 0
+        val api = object : StubHubApi(snapshot = snapshot, eventsWatermark = "a2") {
+            override suspend fun conversations(limit: Int?, cursor: String?): ConversationsPage {
+                requests++
+                return ConversationsPage(snapshot.conversations)
+            }
+        }
+        val engine = DefaultSyncEngine(api, StubAuth(), DefaultEventProjector(db), cursors)
+        val ws = PhaseFakeWs()
+        val scheduler = DefaultSyncScheduler(
+            backgroundScope, engine, ws, cursors, calibrationIntervalMs = 10_000, timeSource = testScheduler.timeSource,
+        )
+        scheduler.start()
+        testScheduler.runCurrent()
+        repeat(3) {
+            testScheduler.advanceTimeBy(3_000)
+            ws.emit(HubServerFrame.Event(ev("a$it", EventEnvelope.RUN_STATUS, data = buildJsonObject {}, runId = "r")))
+        }
+        testScheduler.advanceTimeBy(6_001)
+        assertEquals(1, requests)
+        scheduler.stop()
+    }
+
+    @Test
+    fun calibrationReachesOlderCardsAndStopsOnRepeatedCursor() = runTest {
+        val db = newDb()
+        val snapshot = fixtureSnapshot()
+        val p = DefaultEventProjector(db)
+        p.applySnapshot(snapshot)
+        val requests = mutableListOf<String?>()
+        val api = object : StubHubApi() {
+            override suspend fun conversations(limit: Int?, cursor: String?): ConversationsPage {
+                requests.add(cursor)
+                check(requests.size <= 2)
+                val row = snapshot.conversations.single()
+                return ConversationsPage(
+                    listOf(if (cursor == null) row.copy(conversationId = "other") else row.copy(hasActiveRun = true, activeRunId = "r")),
+                    hasMore = true, nextCursor = "second",
+                )
+            }
+        }
+        DefaultSyncEngine(api, StubAuth(), p, DbEventCursorStore(db)).calibrateConversations()
+        assertEquals(listOf(null, "second"), requests.toList())
+        assertEquals("r", db.hubQueries.selectConversation(CONV).executeAsOne().activeRunId)
+    }
+
     // ── fixture 工厂 ──
 
     private fun ev(

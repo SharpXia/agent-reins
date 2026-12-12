@@ -274,7 +274,7 @@ internal fun thinkCommand(modelsList: ModelsList?): SlashCommand? {
  * wp-10（对齐 iOS wp-8/wp-9）：
  * - 消息操作：右键菜单——复制全文（非合成行非空正文）/ 失败行重发（新意图新键，ADR-07）；
  * - Stop：活跃 run 期间 composer 常驻 Stop（grokbot 式，替代发送键），activeRunId 缺失
- *   （映射未学习）降级「结束中」提示态，不假设 runId 恒有值；
+ *   （映射未学习）保留发送入口，不假设 runId 恒有值；
  * - 审批卡：归属本会话的 pending 审批横条置顶于时间线上方（审批是 run 的前置门，不进滚动区），
  *   批准/拒绝走幂等队列，决策通道不可用显式降级可重试；
  * - 空正文防线：发送条禁空白 + 渲染侧占位（投影层零过滤，空 content 行照常入库）。
@@ -387,9 +387,7 @@ internal fun ConversationScreen(
     // 归属未学习（liveConv = null）时省略不占位，不编造。
     val gateways by client.observeGateways().collectAsState(initial = emptyList())
     val isRunActive = liveConv?.hasActiveRun == true
-    // Stop 可执行 = 活跃 run 且 activeRunId 已习得（wp-5 v4 投影）。映射未学习场景（null——
-    // DefaultEventProjector.setRun 在 resolveConversation 失败时直接 return，不落库）置灰为
-    // 「结束中」提示态，不假设 runId 恒有值、不误触。
+    // Stop 只在实时行有可取消的 runId 时显示。
     val canCancelRun = !liveConv?.activeRunId.isNullOrEmpty()
 
     // 会话级换形象轮（v1.5.2）：会话覆盖档（契约 #34 水合面；null map=未水合、键缺席=无覆盖
@@ -435,7 +433,7 @@ internal fun ConversationScreen(
     }
     // 角色六态同参消费（批次2 列表行恒 false 的两路，本页为真源）：thinkingNow=workActivity
     // 细分（wp-15，仅聊天页细分）；ERROR=末条消息 failed（全覆盖于聊天页，列表行无此信号）。
-    val chatThinkingNow = workActivity.phases.lastOrNull()?.phase == "thinking"
+    val chatThinkingNow = workActivity.isThinkingFor(liveConv)
     val chatAwaitingApproval = approvals.any { it.conversationId == conversationId }
     val chatLastMessageFailed = messages.lastOrNull().isFailedMessage()
     val chatGaze: BotGaze? = pointerGaze
@@ -945,7 +943,8 @@ internal fun ConversationScreen(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = label.ifBlank { "（未命名会话）" },
+                        text = liveConv?.label.orEmpty().ifBlank { label.ifBlank { "（未命名会话）" } },
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
                         style = MaterialTheme.typography.titleMedium,
                     )
                     val gatewayId = liveConv?.gatewayId.orEmpty()
@@ -956,6 +955,15 @@ internal fun ConversationScreen(
                             color = ink.textTertiary, // 原 0xFF999999（DSK-1 散写收敛）
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                if (isRunActive && thinkingIndicator) {
+                    Surface(color = ink.infoSubtle, shape = RoundedCornerShape(50)) {
+                        Text(
+                            if (chatThinkingNow) "思考中" else "处理中",
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            color = ink.accent, style = MaterialTheme.typography.labelMedium,
                         )
                     }
                 }
@@ -994,9 +1002,9 @@ internal fun ConversationScreen(
                 contentAlignment = Alignment.Center,
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text("暂无消息", style = MaterialTheme.typography.titleSmall)
-                    Text(
-                        "发送第一条消息开始（历史随快照与事件流回填）",
+                    Text(if (isRunActive) "等待回复" else "开始对话", style = MaterialTheme.typography.titleSmall)
+                    if (!isRunActive) Text(
+                        "发送消息或添加图片",
                         fontSize = 11.sp,
                         color = ink.textTertiary, // 原 0xFF888888
                         modifier = Modifier.padding(top = 4.dp),
@@ -1074,7 +1082,7 @@ internal fun ConversationScreen(
                         client,
                         conversationId,
                         scope,
-                        thinkingNow = workActivity.phases.lastOrNull()?.phase == "thinking",
+                        thinkingNow = chatThinkingNow,
                         agentLabel = label.ifBlank { "Agent" },
                         streamingPlayback = streamingPlayback,
                         thinkingIndicator = thinkingIndicator,
@@ -1356,14 +1364,7 @@ internal fun ConversationScreen(
                             },
                         ) { Text("■ 停止") }
                     } else {
-                        // #3 修复轮（2026-11-08）：防死锁——run 活跃但 activeRunId 缺失时禁用态
-                        // Stop 不再独占键位：发送键照常可用（排队语义），「结束中」降级为旁注。
-                        // 此前禁用 Stop 独占 + 发送键被替换 = 服务端聚合卡 true 时 composer 整体锁死
-                        //（真机实测 roster 瞬态信号把会话活跃 run 卡死）。
-                        if (isRunActive) {
-                            Text("结束中", fontSize = 10.sp, color = ink.textTertiary) // 原 0xFF999999
-                            Spacer(Modifier.width(6.dp))
-                        }
+                        // 输入草稿或缺少 runId 时显示发送键，不能据此推断「结束中」。
                         // 空正文防线（发送侧）：空白草稿禁发（isNotBlank = 去空白后非空），点击再兜一层。
                         // v1.2.0 多模态：纯附件草稿（文本空、附件非空）放行——契约允许空文本消息，
                         // sendDraft 内再兜「两者皆空禁发」。（Enter 判据 2026-11-21 债清对齐：⌘/Ctrl
@@ -1499,7 +1500,7 @@ private fun UserMessageRow(
             // 保住右贴落位（iOS .trailing 同口径），长正文帽内换行
             modifier = Modifier.widthIn(max = BUBBLE_MAX_WIDTH_DP.dp),
             color = MaterialTheme.colorScheme.primaryContainer,
-            shape = RoundedCornerShape(12.dp),
+            shape = RoundedCornerShape(18.dp),
         ) {
             // 正文选中（2026-11-23 批次二轮）：滑动游标选中局部复制（与行级 ContextMenuArea
             // 右键全文复制并存，见 MessageRow 注）
@@ -1558,7 +1559,7 @@ private fun UserMessageRow(
  *   「流式生成中」），等 final 权威行或用户新意图收敛；
  * - 流式行 + runActive：正文空 或 流式输出关 → thinkingIndicator 开 = Placeholder（占位
  *   文案，2026-11-08 UX 轮「进行中信号收敛到回复占位行」既有口径）、关 = Silent（整行含
- *   时间戳行撤显示，Stop 键/「结束中」旁注等功能面不动）；
+ *   时间戳行撤显示，Stop 键等功能面不动）；
  * - 其余（流式开且正文非空）→ Progressive（▌ 光标 + 「流式生成中」chip，现状）。
  */
 internal enum class StreamingRowPresentation { Placeholder, Progressive, Silent }
@@ -1865,8 +1866,7 @@ private fun AssistantMessageRow(
             // 气泡宽度帽（iOS Catalyst HubMessageRow 640pt 同测度）：列 horizontalAlignment=Start
             // 保住左贴落位（iOS .leading 同口径），长正文帽内换行
             modifier = Modifier.widthIn(max = BUBBLE_MAX_WIDTH_DP.dp),
-            color = MaterialTheme.colorScheme.surfaceVariant,
-            shape = RoundedCornerShape(12.dp),
+            color = Color.Transparent,
         ) {
             when {
                 // 2026-11-07 二轮（x总改版，iOS 同口径）：工作过程条撤显示——进行中信号收敛到
@@ -1908,7 +1908,7 @@ private fun AssistantMessageRow(
                 // 不包（上方两分支与 interactiveCommand 分支天然在包层外）；MarkdownText 内嵌
                 // JsonCardView 随包层覆盖（拖选无害、卡内展开点击不受影响——知情注释）。
                 else -> SelectionContainer {
-                    val bodyModifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                    val bodyModifier = Modifier.padding(vertical = 8.dp)
                     if (isCommandReply) {
                         // 指令回复直出（2026-11-30 用户口径「获取完整数据后解析或直接显示」）：
                         // 纯文本保换行整段即时呈现（不走 Markdown/打字机——逐字揭示会把操作框

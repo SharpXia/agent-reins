@@ -246,12 +246,14 @@ final class HubStore {
     /// 即时删残留行——2026-11-15 死卡修复轮），呈现清单即投影库推送原样。
     private(set) var gatewayActionInFlight: Set<String> = []
 
-    /// #2'（2026-11-07 二轮，x总改版）：thinking 帧在途判定——当前打开会话最新阶段帧
-    /// phase=thinking（run 终态投影清行，帧存在即在途）。数据链：Gateway thinking 流 →
-    /// 桥折帧 run.status{thinking} → 投影 hubRunStatus → observeWorkActivity。驱动回复
-    /// 占位行「正在思考…」（否则「<agent> 正在处理中…」）。
+    /// 与桌面共用阶段判据。旧阶段、其他 run 和子任务都不能独立点亮标题。
     var isThinkingNow: Bool {
-        workActivity?.phases.last?.phase == "thinking"
+        workActivity?.isThinkingFor(conversation: liveSelected) == true
+    }
+
+    var runLabel: String? {
+        guard thinkingIndicator, liveSelected?.hasActiveRun == true else { return nil }
+        return isThinkingNow ? "思考中" : "处理中"
     }
 
     // ---------- wp-15：工具活动捕获（数据面保留：thinking 判定 + 通知/未来复用） ----------
@@ -1047,6 +1049,7 @@ final class HubStore {
     private func watchWorkActivity(_ conv: UiConversation) {
         workActivity = nil
         bridge.hubWatchWorkActivity(conversationId: conv.conversationId) { [weak self] snap in
+            guard self?.selected?.conversationId == conv.conversationId else { return }
             self?.workActivity = snap
         }
     }
@@ -1587,9 +1590,9 @@ final class HubStore {
 
     /// Stop（wp-8②）：取消当前活跃 run（run.cancel）。activeRunId 取会话实时行（wp-5 v4 投影）；
     /// 缺失 = 映射未学习场景（DefaultEventProjector.setRun 在 resolveConversation 失败时不落库），
-    /// 不发命令——UI 呈「结束中」提示态，等 Gateway 终态事件权威收敛，不假设 runId 恒有值。
+    /// 不发命令——UI 保留发送入口，等 Gateway 终态事件权威收敛，不假设 runId 恒有值。
     func stopRun() {
-        guard let runId = liveSelected?.activeRunId else { return }
+        guard let live = liveSelected, live.hasActiveRun, let runId = live.activeRunId, !runId.isEmpty else { return }
         bridge.hubCancelRun(runId: runId)
     }
 

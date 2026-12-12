@@ -55,6 +55,12 @@ class DbEventCursorStore(private val db: HubDatabase) : EventCursorStore {
     }
 }
 
+private fun EventEnvelope.isRunEdge() = when (type) {
+    EventEnvelope.RUN_STARTED, EventEnvelope.RUN_COMPLETED,
+    EventEnvelope.RUN_ABORTED, EventEnvelope.RUN_FAILED -> true
+    else -> false
+}
+
 /**
  * [SyncEngine] 实现：快照落定 / HTTP 增量串行分页 / 事件统一入口（幂等去重 + 游标推进）。
  *
@@ -87,10 +93,11 @@ class DefaultSyncEngine(
      * scope = Dispatchers.Default 真并行），交错可把持久游标拉回到已应用事件 id 之下——resume/
      * catchUp 即重投旧事件，流式 delta 追加非幂等（重复防护责任在引擎，INV-1/INV-2）→ 重复
      * 追加正文。锁只围游标敏感段（事件 RMW、页界判大回写），网络请求在锁外（长时间分页不
-     * 阻塞帧消费）；bootstrap/rebuild 的快照落定写不并发于事件应用（runLoop 引导先于帧收集、
-     * rebuild 与帧消费同协程），不入锁。
+     * 阻塞帧消费）；快照及列表写入也在锁内，避免并发覆盖。
      */
     private val applyMutex = Mutex()
+    private val calibrationMutex = Mutex()
+    private var runRevision = 0L // 仅在 applyMutex 内读写；流式 delta 不使列表请求作废。
 
     private suspend fun markSeen(id: String): Boolean = seenMutex.withLock {
         val fresh = seen.add(id)
@@ -100,9 +107,12 @@ class DefaultSyncEngine(
 
     override suspend fun bootstrap(): SnapshotResponse {
         val snap = auth.withBearer { api.snapshot() }
-        projector.applySnapshot(snap) // 快照整体覆盖（hubCommands/hubSyncState/hubApprovals 保留）
-        cursors.updateSnapshotWatermark(snap.snapshotWatermark)
-        cursors.updateEventCursor(snap.snapshotWatermark)
+        applyMutex.withLock {
+            projector.applySnapshot(snap)
+            cursors.updateSnapshotWatermark(snap.snapshotWatermark)
+            cursors.updateEventCursor(snap.snapshotWatermark)
+            runRevision++
+        }
         return snap
     }
 
@@ -130,12 +140,25 @@ class DefaultSyncEngine(
 
     /**
      * 会话列表校准（08 §4.2 #7，R4 的卡片面）：v1.1 事件不带 conversationId、客户端不建占位卡，
-     * 新会话卡/字段对齐全靠本路径——追平后拉一页列表 upsert 合并（新卡出现；孤儿映射顺带清理）。
+     * 新会话卡/字段对齐全靠本路径——追平后分页拉取列表 upsert 合并（新卡出现；孤儿映射顺带清理）。
      * 失败不阻塞同步循环（下一校准节拍重试）。
      */
     suspend fun calibrateConversations() {
-        val page = auth.withBearer { api.conversations(limit = 200) }
-        if (page.conversations.isNotEmpty()) projector.applyConversations(page.conversations)
+        // 并发列表请求按序完成。网络等待不占事件锁；请求期间若已收到更新的 run 边沿，
+        // 旧列表不能清掉刚出现的 Stop，也不能复活已结束的 run。WSS 边沿另有合并校准。
+        calibrationMutex.withLock {
+            val revision = applyMutex.withLock { runRevision }
+            var cursor: String? = null
+            val visited = mutableSetOf<String>()
+            do {
+                val page = auth.withBearer { api.conversations(limit = 200, cursor = cursor) }
+                applyMutex.withLock {
+                    if (revision != runRevision) return
+                    if (page.conversations.isNotEmpty()) projector.applyConversations(page.conversations)
+                }
+                cursor = page.nextCursor
+            } while (page.hasMore && !cursor.isNullOrBlank() && visited.add(cursor))
+        }
     }
 
     suspend fun onEventArrived(e: EventEnvelope) {
@@ -147,6 +170,7 @@ class DefaultSyncEngine(
             if (c != null && e.id <= c) return@withLock // 幂等 + 水位裁决（ULID 字典序=时间序）
             if (markSeen(e.id)) return@withLock
             projector.applyEvent(e)
+            if (e.isRunEdge()) runRevision++
             if (c == null || e.id > c) cursors.updateEventCursor(e.id)
             createSettled = isConversationCreateSettled(e)
         }
@@ -220,16 +244,14 @@ class DefaultSyncScheduler(
      * 帧**（端点 #33 广播，按键移除，重复应用无副作用）。缺省 null = 钩子关闭。
      */
     private val onConversationAvatarUpdated: ((String, dev.sharpxia.agentreins.hub.avatar.AvatarProfile?) -> Unit)? = null,
+    timeSource: TimeSource = TimeSource.Monotonic,
 ) : SyncScheduler {
 
     override val phase: StateFlow<SyncPhase> get() = phaseSink
 
     private var main: Job? = null
     private val recovery = Channel<Unit>(Channel.CONFLATED)
-    private val bootMark = TimeSource.Monotonic.markNow()
-
-    /** 应用帧时刻（数据面）：R4 周期校准的静默判据（传输层 ping 不刷此戳——无数据静默期正是校准目标）。 */
-    @Volatile private var lastFrameAt = 0L
+    private val bootMark = timeSource.markNow()
 
     /**
      * 传输层活性快照（2026-11-22 FLOW-5）：tick = [HubWsClient.transportActivity] 现值，at =
@@ -275,7 +297,24 @@ class DefaultSyncScheduler(
                 if (cursors.eventCursor() == null) engine.bootstrap()
                 // 帧收集先于 connect 启动：建连即发 resume，ready/事件可能在订阅建立前到达
                 val collector = scope.launch {
-                    ws.frames().collect { onFrame(it) }
+                    // 首次发送可能尚未学到 sessionKey，多 run 结束也需恢复仍在运行的上一条。
+                    // 仅实时生命周期边沿合并拉表，回放由 catchUp 末尾校准；断连取消子任务。
+                    val edges = Channel<Unit>(Channel.CONFLATED)
+                    val calibration = launch {
+                        for (edge in edges) {
+                            delay(1_000)
+                            edges.tryReceive()
+                            runCatching { engine.calibrateConversations() }
+                        }
+                    }
+                    try {
+                        ws.frames().collect { frame ->
+                            onFrame(frame)
+                            if (frame is HubServerFrame.Event && frame.event.isRunEdge()) edges.trySend(Unit)
+                        }
+                    } finally {
+                        calibration.cancel()
+                    }
                 }
                 try {
                     ws.connect(cursors.eventCursor() ?: DbEventCursorStore.ZERO_ULID)
@@ -317,6 +356,7 @@ class DefaultSyncScheduler(
 
     /** 连接在途巡检：看门狗 + 周期校准（帧分发已在 runLoop 的 collector 上）。返回即连接已断。 */
     private suspend fun consumeUntilClosed() {
+        var lastCalibrationAt = nowMs()
         while (currentCoroutineContext().isActive) {
             delay(5_000)
             if (ws.closed.value != null) break
@@ -336,16 +376,15 @@ class DefaultSyncScheduler(
                 ws.close()
                 break
             }
-            if (lastFrameAt != 0L && now - lastFrameAt >= calibrationIntervalMs) {
-                // R4 周期校准（应用帧静默即对账；不阻塞帧消费循环节奏）；追平成功即收敛 linked
-                //（wp-10 提示条消失相位兜底）
+            if (now - lastCalibrationAt >= calibrationIntervalMs) {
+                // 从上次巡检对账计时。其他会话的持续流量不能无限推迟漏帧修复，静默也不能每 5s 重拉。
+                lastCalibrationAt = now
                 if (runCatching { engine.catchUp() }.getOrDefault(false)) setPhase(SyncPhase.Linked)
             }
         }
     }
 
     private suspend fun onFrame(frame: HubServerFrame) {
-        lastFrameAt = nowMs()
         when (frame) {
             is HubServerFrame.Ready -> {
                 frame.pollIntervalMs?.let { if (it > 0) pollIntervalMs = it }

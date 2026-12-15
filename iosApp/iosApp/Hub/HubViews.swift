@@ -727,6 +727,12 @@ struct HubChatView: View {
     /// 复位通道。
     #if targetEnvironment(macCatalyst)
     @State private var composerFocused: Bool = false
+    /// 切会话聚焦锁存（2026-12-15 用户反馈「切换会话后可直接输入」）：composer 焦点镜像
+    /// @State 随 .id(conversationId) 换会话即重建，onAppear 首次现身置 composerFocused=true
+    /// → updateUIView 挂窗后 becomeFirstResponder（未挂窗时 window 守卫等下一帧 update 重试）。
+    /// 锁存 = 同一会话身份只让一次——onAppear 随分栏重排/窗口遮挡复现时不抢回焦点（用户
+    /// 点侧栏/滚历史后焦点不被强行拽回输入框）。
+    @State private var composerFocusArmed = false
     #else
     @FocusState private var composerFocused: Bool
     #endif
@@ -1827,7 +1833,29 @@ struct HubChatView: View {
         } message: {
             Text("仅从本机删除显示；服务端历史不受影响，重新同步后可能重新出现。")
         }
-        .onAppear { hub.open(conv) }
+        .onAppear {
+            #if targetEnvironment(macCatalyst)
+            // Mac 分栏开卡由入口先行 hub.open（MacSplitRoot.openConversation / MacCommands /
+            // 通知点跳 / dev 探针，全部先置 selected 再出视图）——onAppear 不再 open。撤掉它
+            // 是因为 onAppear 会随分栏重排/窗口遮挡变化**复现**：复现一次 = 整体重置一次
+            // （messages 清空重订阅 + 翻页/已读基线归零 + selected 翻转）。2026-12-15 取证：
+            // minix 聊天期会话列表随消息事件重建，触发本闭包以陈旧 conv 复现——coding 视图
+            // 把 selected 翻回 coding（readUpTo=25 的陈旧 mark 即此来源）再翻回 minix，
+            // minix 自身 499/500 同值重发也是基线被归零的足迹。iOS 推入路径保留
+            // onAppear-open（NavigationLink 目的地无先行 open，本闭包即开卡者）。
+            if !composerFocusArmed {
+                composerFocusArmed = true
+                composerFocused = true
+            }
+            #else
+            hub.open(conv)
+            #endif
+            // 首报已读（wp-12 onAppear 首报；Mac 在此恒 selected==conv，iOS 紧跟 open 之后
+            // selected==conv）。选中门 = 陈旧/复现视图不得代已选会话上报（见上注取证）。
+            if hub.selected?.conversationId == conv.conversationId {
+                hub.markReadUpTo(maxRenderedSeq)
+            }
+        }
         #if !targetEnvironment(macCatalyst)
         // NavigationLink 推入的详情也要随列表退场。Mac 分栏由 selected 控制。
         .onChange(of: liveConv != nil) { _, visible in
@@ -1852,14 +1880,19 @@ struct HubChatView: View {
         }
         #endif
         // wp-12：持续已读上报（桌面 maxRenderedSeq 驱动 LaunchedEffect 同型，替代旧
-        // appear+400ms 单次取值）——onAppear 首报（首帧慢于旧 400ms 定时器也照报，快照
-        // 先到不漏）+ onChange 增量推进（会话打开期间新 final 行渲染即上报，streaming
+        // appear+400ms 单次取值）——onAppear 首报（收进外层 onAppear，open/聚焦之后按
+        // 选中门执行；首帧慢于旧 400ms 定时器也照报，快照先到不漏）+ onChange 增量推进（会话打开期间新 final 行渲染即上报，streaming
         // 占位行不入水位——其 seq=lastSeq+1 与 final 行真实 seq 同值，流式期上报会被
         // 服务端 readUpTo 存在性校验 400 拒收且毒化基线，根因链见 maxRenderedSeq 注），
         // 回列表不再假未读；只推进不回退由 HubStore.markReadUpTo 基线承担。挂外层
         // VStack：空态（时间线被占位替换）与时间线两态都活着。
-        .onAppear { hub.markReadUpTo(maxRenderedSeq) }
-        .onChange(of: maxRenderedSeq) { _, latest in hub.markReadUpTo(latest) }
+        .onChange(of: maxRenderedSeq) { _, latest in
+            // 选中门（2026-12-15）：本视图 conv 必须仍是当前选中会话才可上报——分栏重排
+            // 复现的陈旧视图（conv≠selected）曾借共享 hub.messages 的水位给旧会话错报
+            // 已读（同轮取证：coding 收到 minix 聊天期的 readUpTo=25 mark）。
+            guard hub.selected?.conversationId == conv.conversationId else { return }
+            hub.markReadUpTo(latest)
+        }
         // v1.4 查看器：全屏图片查看器（黑底/捏合/平移/双击/下拉关闭/翻页，见 ImageViewer.swift）。
         // item 驱动：载荷 Identifiable，置 nil 即收（下拉关闭与右上按钮同走 openViewer 的 binding）。
         .fullScreenCover(item: $imageViewer) { payload in
@@ -2504,7 +2537,14 @@ private struct ComposerTextView: UIViewRepresentable {
 
     func updateUIView(_ view: ComposerTextViewBase, context: Context) {
         view.maxHeightLines = maxHeightLines
-        if view.text != text.wrappedValue {
+        // IME 组合期让行（2026-12-15 用户反馈「光标移到已输入内容中间再输入，落到末尾」根修）：
+        // 组合期草稿层刻意让行不同步（textViewDidChange 门，draftText 恒为组合前文本），此刻
+        // view.text（含未上屏 marked text）≠ 绑定值是**组合机制的常态**而非漂移——照旧回写
+        // view.text 会销毁组合态并把光标推到文本末尾：输入点在末尾时回写无感（光标本就该在
+        // 末尾），输入点在中间即「打字落到末尾」。markedTextRange 回 nil 后绑定已被
+        // textViewDidChange 同步为同值，此处条件不成立零回写；真正需要程序化回写的场景
+        // （斜杠预填/发送清空/切会话草稿恢复）组合态必然不在场。
+        if view.markedTextRange == nil, view.text != text.wrappedValue {
             view.text = text.wrappedValue
             view.refreshHeight()
         }

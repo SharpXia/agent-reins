@@ -2602,9 +2602,21 @@ private struct ComposerTextView: UIViewRepresentable {
         }
         if focus.wrappedValue, !view.isFirstResponder {
             // window 守卫（2026-11-23 回归修复轮③）：不在窗上的视图 becomeFirstResponder
-            // 恒失败（UIKit 拒绝并刷控制台告警），且在 SwiftUI 更新事务中途调 become 属于
-            // 已知脆弱点——只对已挂窗视图执行，未挂窗等下一帧 update 再试。
-            if view.window != nil { view.becomeFirstResponder() }
+            // 恒失败（UIKit 拒绝并刷控制台告警）——未挂窗等下一帧 update 再试。
+            // **become 不得在 SwiftUI 更新事务中途同步调用**（updateUIView 本身就在事务里；
+            // 2026-11-23 注释已标「已知脆弱点」，0.5.39 切会话自动聚焦首次真正踩中：装机
+            // 实证点击会话条目即主线程冻结）——挪到下一 runloop 拍执行：当前更新事务先
+            // 收敛，first responder 切换与 didBeginEditing→focus=true 回写都落在事务外；
+            // focusPending 门闩防同帧重复排程。
+            let coordinator = context.coordinator
+            if view.window != nil, !coordinator.focusPending {
+                coordinator.focusPending = true
+                DispatchQueue.main.async { [weak view] in
+                    coordinator.focusPending = false
+                    guard let view, view.window != nil else { return }
+                    view.becomeFirstResponder()
+                }
+            }
         } else if !focus.wrappedValue, view.isFirstResponder {
             view.resignFirstResponder()
         }
@@ -2616,6 +2628,8 @@ private struct ComposerTextView: UIViewRepresentable {
 
     final class Coordinator: NSObject, UITextViewDelegate {
         var parent: ComposerTextView
+        /// 切会话自动聚焦的成为第一响应者排程门闩（2026-12-16 卡死根修,见 updateUIView focus 注）。
+        var focusPending = false
         init(_ parent: ComposerTextView) { self.parent = parent }
 
         func textViewDidChange(_ textView: UITextView) {

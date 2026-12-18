@@ -67,11 +67,10 @@ class DefaultCommandClient(
             api.sendMessage(conversationId, SendMessageRequest(idempotencyKey = key, message = text, attachments = attachments))
         }
 
-    override suspend fun markRead(conversationId: String, readUpTo: Long) {
+    override suspend fun markRead(conversationId: String, readUpTo: Long): CommandReceipt? =
         enqueueAndSubmit("read.mark", conversationId, payload = { readUpTo.toString() }) { key ->
             api.markRead(conversationId, ReadCursorRequest(idempotencyKey = key, readUpTo = readUpTo))
         }
-    }
 
     override suspend fun cancelRun(runId: String) {
         enqueueAndSubmit("run.cancel", null, payload = { runId }) { key ->

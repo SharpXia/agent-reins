@@ -18,8 +18,9 @@ interface CommandClient {
      */
     suspend fun sendMessage(conversationId: String, text: String, attachments: List<AttachmentRef> = emptyList()): CommandReceipt?
 
-    /** 已读上报（会话完整渲染后调用；readUpTo = 已渲染最大 message seq）。 */
-    suspend fun markRead(conversationId: String, readUpTo: Long)
+    /** 已读上报（会话完整渲染后调用；readUpTo = 已渲染最大 message seq）。返回 PERSISTED 回执；
+     *  确定性拒绝/网络不可达 null（2026-12-18 起调用方据此回滚已读基线，防一次拒绝=会话期停摆）。 */
+    suspend fun markRead(conversationId: String, readUpTo: Long): CommandReceipt?
 
     /** 取消 Run（runId 从事件流获得；已结束后取消为幂等成功）。 */
     suspend fun cancelRun(runId: String)

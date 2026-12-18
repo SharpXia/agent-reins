@@ -1617,7 +1617,7 @@ final class HubStore {
         let previous = reportedReadUpTo
         reportedReadUpTo = seq
         bridge.hubMarkRead(conversationId: c.conversationId, readUpTo: seq) { [weak self] ok in
-            guard let self, !ok, self.reportedReadUpTo == seq else { return }
+            guard let self, !ok.boolValue, self.reportedReadUpTo == seq else { return }
             self.reportedReadUpTo = previous
         }
     }

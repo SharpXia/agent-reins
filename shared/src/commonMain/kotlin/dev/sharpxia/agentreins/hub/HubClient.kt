@@ -704,10 +704,10 @@ class DefaultHubClient(
         }
     }
 
-    /** 会话完整渲染后上报已读（readUpTo = 已渲染最大 seq）。 */
-    suspend fun markRead(conversationId: String, readUpTo: Long) {
+        /** 会话完整渲染后上报已读（readUpTo = 已渲染最大 seq）。返回 PERSISTED 回执；
+     *  确定性拒绝/网络不可达 null（2026-12-18 起调用方据此回滚已读基线，防一次拒绝=会话期停摆）。 */
+    suspend fun markRead(conversationId: String, readUpTo: Long): CommandReceipt? =
         commands?.markRead(conversationId, readUpTo)
-    }
 
     // ── v1.3.0：gateway.agents_changed 防抖回拉（多网关轮设计稿 §3.1/§3.2） ──────────
 

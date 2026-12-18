@@ -1072,9 +1072,20 @@ struct HubChatView: View {
     /// 占位行（「正在思考…/xx 正在处理中…」动画文案，见 HubMessageRow）；workActivity 数据面
     /// 保留（isThinkingNow 判定依赖）。
 
+    /// 未收敛 uiState 闭集（2026-12-18 已读游标 400 修复轮）：乐观行插入时 state 恒 'final'
+    /// （DefaultCommandClient.enqueueAndSubmit），失败标记落 uiState 列（submit 失败分支
+    /// setMessageUiStateByIdem("failed")），placeFailedRowSeq 再把该行挪到本地 max(seq)+1——
+    /// 此行（state='final' + uiState='failed' + 服务端不存在的 seq）若入水位，read.mark 恒被
+    /// 服务端存在性校验 400 拒（命令不落行、游标不动），徽标永挂（取证：iPad 12-15/16 对
+    /// miniX 八次 FAILED 发送后幻影成型，2026-12-18 实锤五连 400）。sending/queued 同理排除
+    /// （Mac 本地库活体：seq=26 state='final' uiState='sending'）。uiState 为 nil/空=服务端
+    /// 权威行（assistant 行无 ui 态），照常计入。
+    static let unconvergedUiStates: Set<String> = ["sending", "queued", "failed"]
+
     /// wp-12：已渲染最大真实 seq（桌面 ConversationScreen.maxRenderedReadSeq 同口径双端
-    /// 对锁，单端改口径须双端同步）——乐观行占位 seq（Int64.max）、failed 行与 streaming
-    /// 行（含 dstream 占位行）三类均不计入。2026-11-22 未读债修复轮废止旧「streaming 行
+    /// 对锁，单端改口径须双端同步）——乐观行占位 seq（Int64.max）、failed 行、streaming
+    /// 行（含 dstream 占位行）与未收敛 uiState 行（unconvergedUiStates，见上注）均不计入。
+    /// 2026-11-22 未读债修复轮废止旧「streaming 行
     /// 已渲染即计入」口径：占位行 seq=conv.lastSeq+1（投影层不推进 lastSeq）恰与该 run
     /// assistant final 行落库的真实 seq 同值，计入即「借未来的 seq」——流式期按它上报被
     /// 服务端 readUpTo 存在性校验恒拒（400 HUB-BIZ-004「不指向当前化身既有 message seq」，
@@ -1089,6 +1100,7 @@ struct HubChatView: View {
             .filter {
                 $0.seq != HubStore.optimisticSeqSentinel && $0.state != "failed"
                     && $0.state != "streaming"
+                    && !HubChatView.unconvergedUiStates.contains($0.uiState ?? "")
             }
             .map(\.seq)
             .max() ?? 0

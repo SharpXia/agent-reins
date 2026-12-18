@@ -65,6 +65,37 @@ class ReadReportWatermarkTest {
         assertEquals(4L, maxRenderedReadSeq(messages))
     }
 
+    /** 幻影行（2026-12-18 已读游标 400 修复轮）：失败行 uiState='failed' 但 state 恒 'final'
+     *  （插入口径 + submit 失败分支 setMessageUiStateByIdem），placeFailedRowSeq 挪到本地
+     *  max+1 = 服务端不存在的 seq——计入水位即 read.mark 恒 400（iPad 12-15/16 八次 FAILED
+     *  发送后幻影成型实锤）。sending/queued 同闭集排除（Mac 本地库活体：seq=26 state='final'
+     *  uiState='sending'）；uiState null/空 = 服务端权威行照常计入。与 iOS
+     *  HubChatView.unconvergedUiStates 同闭集对锁。 */
+    @Test
+    fun unconvergedUiStateRowsExcludedFromWatermark() {
+        // 幻影行（state='final' + uiState='failed'，seq=本地 max+1=6）不入水位，水位停 5；
+        // sending/queued 同排除。uiState=null 的权威行照常计入。
+        val messages = listOf(
+            msg("done-4", 4L, "final").copy(uiState = "delivered"),
+            msg("done-5", 5L, "final").copy(uiState = ""),
+            msg("phantom-6", 6L, "final").copy(uiState = "failed"),
+            msg("inflight-7", 7L, "final").copy(uiState = "sending"),
+            msg("queued-8", 8L, "final").copy(uiState = "queued"),
+        )
+        assertEquals(5L, maxRenderedReadSeq(messages))
+    }
+
+    @Test
+    fun trailingUnconvergedRowsHoldWatermarkAtLastConverged() {
+        // 尾部全为未收敛行（失败行 + 在途哨兵已由哨兵臂排除）：水位停在最后的收敛真实行，
+        // 幻影 seq 不再上报（修复前水位=9 → read.mark(9) 服务端恒 400 → 游标永挂）
+        val messages = listOf(
+            msg("done-5", 5L, "final").copy(uiState = "delivered"),
+            msg("phantom-9", 9L, "final").copy(uiState = "failed"),
+        )
+        assertEquals(5L, maxRenderedReadSeq(messages))
+    }
+
     @Test
     fun emptyOrFullyExcludedMessagesYieldZero() {
         assertEquals(0L, maxRenderedReadSeq(emptyList()))

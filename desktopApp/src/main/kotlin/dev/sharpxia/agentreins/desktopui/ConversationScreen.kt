@@ -132,9 +132,17 @@ private fun UiMessage?.isFailedMessage(): Boolean {
 }
 
 /**
- * 已读上报水位 = 已渲染行中最大的真实服务端 seq（2026-11-22 B3 根修，排除三类非真实行）：
+ * 已读上报水位 = 已渲染行中最大的真实服务端 seq（2026-11-22 B3 根修，排除四类非真实行）：
  * - 乐观哨兵行（seq=Long.MAX_VALUE 占位，服务端尚无对应行）；
  * - failed 行（非服务端消息行，不上报）；
+ * - 未收敛 uiState 行（sending/queued/failed；2026-12-18 已读游标 400 修复轮）——乐观行插入
+ *   时 state 恒 'final'（DefaultCommandClient.enqueueAndSubmit），失败标记落 uiState 列
+ *   （submit 失败分支 setMessageUiStateByIdem），placeFailedRowSeq 再把该行挪到本地
+ *   max(seq)+1：此行（state='final' + uiState='failed' + 服务端不存在的 seq）若入水位，
+ *   read.mark 恒被服务端存在性校验 400 拒（命令不落行、游标不动、基线已先行），徽标永挂
+ *   （取证：iPad 12-15/16 对 miniX 八次 FAILED 发送后幻影成型，2026-12-18 实锤五连 400）。
+ *   uiState 为 null/空 = 服务端权威行（assistant 行无 ui 态），照常计入。与 iOS
+ *   HubChatView.unconvergedUiStates 同闭集对锁，单端改值须双端同步；
  * - 流式行（state="streaming"，含 dstream:<runId> 占位行）——其 seq=conv.lastSeq+1（投影层
  *   占位行不推进 lastSeq，DefaultEventProjector 同口径）恰与该 run assistant final 行落库的
  *   真实 seq 同值：计入即「借未来 seq」——流式期按它上报被服务端 readUpTo 存在性校验恒拒
@@ -145,9 +153,15 @@ private fun UiMessage?.isFailedMessage(): Boolean {
  *   预支已读，final 落地时无打开视图→未读=1 属正确语义。
  * 与 iOS HubViews.swift HubChatView maxRenderedSeq 同口径双端对锁（单端改口径须双端同步）。
  */
+/** 与 iOS HubChatView.unconvergedUiStates 同闭集（见 maxRenderedReadSeq 注）。 */
+private val UNCONVERGED_UI_STATES = setOf("sending", "queued", "failed")
+
 internal fun maxRenderedReadSeq(messages: List<UiMessage>): Long =
     messages
-        .filter { it.seq != OPTIMISTIC_SEQ_SENTINEL && it.state != "failed" && it.state != "streaming" }
+        .filter {
+            it.seq != OPTIMISTIC_SEQ_SENTINEL && it.state != "failed" && it.state != "streaming"
+                && (it.uiState == null || it.uiState !in UNCONVERGED_UI_STATES)
+        }
         .maxOfOrNull { it.seq } ?: 0L
 
 /** 动态斜杠命令目录内存缓存 TTL（2026-11-07 动态目录轮）：5 分钟，过期即重拉。 */
@@ -485,11 +499,16 @@ internal fun ConversationScreen(
     // 2026-11-22 B3 根修：口径换 maxRenderedReadSeq——排除流式行（不借 lastSeq+1 的未来 seq），
     // 流式期不上报，final 收敛时水位 lastSeq→S 真实跳变触发本效果重报，此刻行已在服务端→
     // 受理→read.updated 回声清零（旧内联口径计入流式行的根因链见该函数注）。
+    // 2026-12-18 已读游标 400 修复轮：失败回滚基线（与 iOS HubStore.markReadUpTo 同型）——
+    // 基线先行 + 失败静默 = 一次拒绝即会话期停摆（后续上报被 `seq > 基线` 吞掉）。
     val maxRenderedSeq = maxRenderedReadSeq(messages)
     LaunchedEffect(conversationId, maxRenderedSeq) {
         if (maxRenderedSeq > reportedReadUpTo) {
+            val previous = reportedReadUpTo
             reportedReadUpTo = maxRenderedSeq
-            client.markRead(conversationId, maxRenderedSeq)
+            if (client.markRead(conversationId, maxRenderedSeq) == null) {
+                reportedReadUpTo = previous
+            }
         }
     }
 

@@ -1607,11 +1607,19 @@ final class HubStore {
     private var reportedReadUpTo: Int64 = 0
 
     /// 上报已读（会话页渲染侧持续驱动，seq = 已渲染最大真实 seq）：只推进不回退（wp-12）。
-    /// 每次推进 = 幂等队列 read.cursor 新意图新键（ADR-07）；桥侧失败静默（尽力而为增强面）。
+    /// 每次推进 = 幂等队列 read.cursor 新意图新键（ADR-07）。基线先行推进 + 失败回滚
+    /// （2026-12-18 已读游标 400 修复轮）：原实现失败静默且基线已先行——一次拒绝 = 会话期
+    /// 永久停摆（后续上报被 `seq > 基线` 吞掉，重进会话才归零重报）。现失败（确定性拒绝/
+    /// 网络不可达）回滚基线到前值，下次水位变化自然重报；成功路径语义不变。回滚仅在前值
+    /// 未被并发推进时生效（maxRenderedSeq 恒递增、回调异步抵达，防御性条件）。
     func markReadUpTo(_ seq: Int64) {
         guard seq > reportedReadUpTo, let c = selected else { return }
+        let previous = reportedReadUpTo
         reportedReadUpTo = seq
-        bridge.hubMarkRead(conversationId: c.conversationId, readUpTo: seq)
+        bridge.hubMarkRead(conversationId: c.conversationId, readUpTo: seq) { [weak self] ok in
+            guard let self, !ok, self.reportedReadUpTo == seq else { return }
+            self.reportedReadUpTo = previous
+        }
     }
 
     // ---------- wp-13：通知面（iOS 本地通知 + 按会话静音） ----------

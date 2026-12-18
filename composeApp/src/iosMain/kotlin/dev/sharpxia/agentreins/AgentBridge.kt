@@ -613,9 +613,13 @@ class AgentBridge {
         scope.launch { runCatching { hubClient?.commands?.cancelRun(runId) } }
     }
 
-    /** 会话渲染完整后上报已读（readUpTo = 已渲染最大 seq）。 */
-    fun hubMarkRead(conversationId: String, readUpTo: Long) {
-        scope.launch { runCatching { hubClient?.markRead(conversationId, readUpTo) } }
+    /** 会话渲染完整后上报已读（readUpTo = 已渲染最大 seq）。onDone true = 取得 PERSISTED 回执；
+     *  确定性拒绝/网络不可达 false（调用方据此回滚已读基线，2026-12-18 修复轮）。 */
+    fun hubMarkRead(conversationId: String, readUpTo: Long, onDone: ((Boolean) -> Unit)? = null) {
+        scope.launch {
+            val ok = runCatching { hubClient?.markRead(conversationId, readUpTo) }.getOrNull() != null
+            onDone?.invoke(ok)
+        }
     }
 
     /**
